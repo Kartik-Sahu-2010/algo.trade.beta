@@ -1,0 +1,41 @@
+"""Shared models for the Backtest Streamlit page."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+
+@dataclass(frozen=True)
+class BacktestFormValues:
+    strategy_key: str
+    asset_type: str
+    symbol: str
+    exchange: str
+    timeframe: str
+    opt_underlying: str
+    opt_expiry: date
+    opt_strike: int | float
+    opt_type: str
+    fast_ema: int
+    slow_ema: int
+    rr: float
+    from_date: date
+    to_date: date
+    wait_min: int
+    force_exit_h: int
+    force_exit_m: int
+    qty: int
+    effective_qty: int
+    max_trades: int
+    max_daily_loss: float
+    max_capital: float
+    fill_policy: str
+    data_source: str
+    csv_path: str | None
+    run_requested: bool = False
+
+
+@dataclass(frozen=True)
+class BacktestRunResult:
+    result: object
+    params: dict[str, object]

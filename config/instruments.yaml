@@ -1,0 +1,54 @@
+# Default instruments for backtesting and live trading
+# Instrument tokens can be fetched from Kite Connect instruments API
+
+instruments:
+  - symbol: NIFTY
+    exchange: NSE
+    instrument_token: 256265
+    lot_size: 1
+    tick_size: 0.05
+    description: Nifty 50 Index
+
+  - symbol: BANKNIFTY
+    exchange: NSE
+    instrument_token: 260105
+    lot_size: 1
+    tick_size: 0.05
+    description: Bank Nifty Index
+
+  - symbol: RELIANCE
+    exchange: NSE
+    instrument_token: 738561
+    lot_size: 1
+    tick_size: 0.05
+    description: Reliance Industries
+
+  - symbol: HDFCBANK
+    exchange: NSE
+    instrument_token: 341249
+    lot_size: 1
+    tick_size: 0.05
+    description: HDFC Bank
+
+  - symbol: INFY
+    exchange: NSE
+    instrument_token: 408065
+    lot_size: 1
+    tick_size: 0.05
+    description: Infosys
+
+timeframes:
+  - label: "1 minute"
+    value: "minute"
+  - label: "3 minutes"
+    value: "3minute"
+  - label: "5 minutes"
+    value: "5minute"
+  - label: "15 minutes"
+    value: "15minute"
+  - label: "30 minutes"
+    value: "30minute"
+  - label: "60 minutes"
+    value: "60minute"
+  - label: "Day"
+    value: "day"

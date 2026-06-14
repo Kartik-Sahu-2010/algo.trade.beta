@@ -1,0 +1,118 @@
+"""Backtest execution orchestration for the Streamlit UI."""
+from __future__ import annotations
+
+import streamlit as st
+
+from config.settings import StrategyConfig
+from src.core.enums import FillPolicy, TradingMode
+from src.engine.backtest_engine import BacktestEngine
+from src.strategies.registry import create_strategy, get_strategy_definition
+from src.ui.backtest.data import load_from_csv, load_from_kite, resolve_nfo_token
+from src.ui.backtest.models import BacktestFormValues, BacktestRunResult
+
+
+def run_backtest(values: BacktestFormValues) -> BacktestRunResult:
+    if values.fast_ema >= values.slow_ema:
+        st.error("Fast EMA must be less than Slow EMA.")
+        st.stop()
+    if values.data_source == "CSV File" and not values.csv_path:
+        st.error("Enter a CSV file path.")
+        st.stop()
+
+    instrument_token = _resolve_instrument_token(values)
+    candles = _load_candles(values, instrument_token)
+    if candles is None or candles.empty:
+        st.stop()
+
+    config = _build_strategy_config(values, instrument_token)
+    definition = get_strategy_definition(values.strategy_key)
+
+    with st.spinner(f"Running {definition.name} backtest..."):
+        strategy = create_strategy(values.strategy_key, config)
+        engine = BacktestEngine(strategy, config)
+        try:
+            result = engine.run(candles)
+        except Exception as exc:
+            st.error(f"Backtest error: {exc}")
+            st.exception(exc)
+            st.stop()
+
+    return BacktestRunResult(
+        result=result,
+        params={
+            "strategy_key": values.strategy_key,
+            "strategy_name": definition.name,
+            "fast_ema": values.fast_ema,
+            "slow_ema": values.slow_ema,
+            "symbol": values.symbol,
+            "timeframe": values.timeframe,
+        },
+    )
+
+
+def _resolve_instrument_token(values: BacktestFormValues) -> int:
+    if values.asset_type != "Option":
+        return 0
+    if values.data_source != "Kite Connect":
+        st.error("Option data requires **Kite Connect**. Switch the data source or use a CSV for stocks.")
+        st.stop()
+    with st.spinner(
+        f"Looking up {values.opt_underlying} {int(values.opt_strike)} "
+        f"{values.opt_type} {values.opt_expiry} in NFO..."
+    ):
+        token = resolve_nfo_token(
+            values.opt_underlying,
+            values.opt_expiry,
+            float(values.opt_strike),
+            values.opt_type,
+        )
+    if token is None:
+        st.error(
+            f"Option not found: **{values.opt_underlying} {int(values.opt_strike)} {values.opt_type}** "
+            f"expiry {values.opt_expiry}.  \n"
+            "Verify that the contract exists and Kite is connected."
+        )
+        st.stop()
+    return token
+
+
+def _load_candles(values: BacktestFormValues, instrument_token: int):
+    if values.data_source == "Kite Connect":
+        return load_from_kite(
+            values.symbol,
+            values.exchange,
+            instrument_token,
+            values.from_date,
+            values.to_date,
+            values.timeframe,
+        )
+    with st.spinner("Loading CSV..."):
+        return load_from_csv(values.csv_path or "", values.from_date, values.to_date, values.timeframe)
+
+
+def _build_strategy_config(values: BacktestFormValues, instrument_token: int) -> StrategyConfig:
+    try:
+        return StrategyConfig(
+            strategy_key=values.strategy_key,
+            symbol=values.symbol,
+            exchange=values.exchange,
+            instrument_token=instrument_token,
+            timeframe=values.timeframe,
+            from_date=values.from_date,
+            to_date=values.to_date,
+            fast_ema_length=values.fast_ema,
+            slow_ema_length=values.slow_ema,
+            risk_reward=values.rr,
+            wait_minutes_after_open=int(values.wait_min),
+            force_exit_hour=int(values.force_exit_h),
+            force_exit_minute=int(values.force_exit_m),
+            quantity=int(values.effective_qty),
+            max_trades_per_day=int(values.max_trades),
+            max_daily_loss=float(values.max_daily_loss),
+            max_capital_per_trade=float(values.max_capital),
+            fill_policy=FillPolicy(values.fill_policy),
+            mode=TradingMode.BACKTEST,
+        )
+    except Exception as exc:
+        st.error(f"Invalid configuration: {exc}")
+        st.stop()

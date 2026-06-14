@@ -1,0 +1,41 @@
+# Default strategy parameters for DailyResetEMAPullback strategy
+# These are overridden by environment variables or UI inputs
+
+strategy:
+  name: DailyResetEMAPullback
+  version: "1.0.0"
+  description: >
+    EMA pullback strategy with daily reset. Waits for EMA20 > EMA50 uptrend,
+    a clean candle above EMA20, then a pullback below EMA20 but above EMA50.
+    Enters long when close breaks the pullback candle high.
+
+parameters:
+  fast_ema_length: 20
+  slow_ema_length: 50
+  risk_reward: 4.0
+
+session:
+  exchange: NSE
+  timezone: Asia/Kolkata
+  session_start_hour: 9
+  session_start_minute: 15
+  wait_minutes_after_open: 50
+  force_exit_hour: 15
+  force_exit_minute: 10
+
+date_filter:
+  use_date_filter: true
+  from_date: "2025-01-01"
+  to_date: "2026-12-31"
+
+execution:
+  timeframe: "5minute"
+  quantity: 1
+  max_trades_per_day: 1
+  allow_short: false
+  fill_policy: CONSERVATIVE
+
+risk:
+  max_daily_loss: 5000.0
+  max_capital_per_trade: 100000.0
+  max_quantity: 100
