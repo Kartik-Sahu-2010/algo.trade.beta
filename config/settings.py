@@ -30,7 +30,7 @@ class AppSettings(BaseSettings):
         description="Safety gate. Must be explicitly true to place live orders.",
     )
     default_mode: TradingMode = Field(default=TradingMode.BACKTEST)
-    log_level: str = Field(default="INFO")
+    log_level: str = Field(default="DEBUG")
     log_file: str = Field(default="logs/algo_trade.log")
     data_cache_dir: str = Field(default="data/cache")
 

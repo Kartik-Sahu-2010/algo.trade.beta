@@ -79,6 +79,7 @@ def _live_cfg(tmp_path: Path) -> LiveExecutionConfig:
         price_check_interval_ms=10,
         order_checks_per_second=20,
         entry_order_timeout_seconds=0.05,
+        max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
     )
 

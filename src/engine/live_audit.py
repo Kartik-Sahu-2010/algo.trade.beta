@@ -16,7 +16,7 @@ logger = get_logger(__name__)
 
 
 TRADE_COLUMNS = [
-    "event_time", "session_id", "mode", "event_type", "reason", "failure_reason",
+    "event_time", "session_id", "mode", "trade_id", "event_type", "reason", "failure_reason",
     "symbol", "instrument_token", "strategy_key", "timeframe", "candle_time",
     "open", "high", "low", "close", "fast_ema", "slow_ema", "pullback_high",
     "setup_low", "strategy_entry", "entry_bandwidth", "entry_cap", "live_buy_price",
@@ -28,8 +28,13 @@ TRADE_COLUMNS = [
 
 ORDER_COLUMNS = [
     "event_time", "session_id", "mode", "order_role", "order_id", "status", "side",
-    "symbol", "exchange", "order_type", "limit_price", "trigger_price", "quantity",
-    "filled_quantity", "average_price", "reason", "failure_reason",
+    "symbol", "exchange", "instrument_token", "strategy_key", "timeframe", "trade_id",
+    "signal_time", "candle_time", "fast_ema", "slow_ema", "pullback_high", "setup_low",
+    "strategy_entry", "entry_bandwidth", "entry_cap", "live_buy_price", "actual_entry_price",
+    "stop_loss", "target_price", "ltp",
+    "entry_order_id", "target_order_id", "stop_order_id", "exit_order_id", "exit_reason", "pnl",
+    "order_type", "limit_price", "trigger_price", "quantity", "filled_quantity",
+    "pending_quantity", "average_price", "status_message", "reason", "failure_reason",
 ]
 
 CANDLE_COLUMNS = [
@@ -79,15 +84,18 @@ class LiveCsvAuditLogger:
         self.day_dir.mkdir(parents=True, exist_ok=True)
         self._thread = Thread(target=self._run, name="live-csv-audit-writer", daemon=True)
         self._thread.start()
+        logger.info("Live audit writer started dir={} async={}", self.day_dir, self.async_write)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         if self.async_write and self._thread is not None:
+            logger.debug("Live audit writer close requested pending_items={}", self._queue.qsize())
             self._queue.put(None, timeout=1)
             self._queue.join()
             self._thread.join(timeout=2)
+            logger.info("Live audit writer closed dir={}", self.day_dir)
 
     def flush(self) -> None:
         if self.async_write and self._thread is not None:
@@ -137,13 +145,34 @@ class LiveCsvAuditLogger:
         prefix, columns = AUDIT_FILES[audit_type]
         self.day_dir.mkdir(parents=True, exist_ok=True)
         path = self.day_dir / f"{prefix}_{self.trading_day.isoformat()}.csv"
+        if path.exists() and path.stat().st_size > 0:
+            self._ensure_schema(path, columns)
         write_header = not path.exists() or path.stat().st_size == 0
         normalized = self._normalize_row(row, columns)
         with path.open("a", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
             if write_header:
                 writer.writeheader()
+                logger.info("Live audit file created type={} path={}", audit_type, path)
             writer.writerow(normalized)
+
+    @staticmethod
+    def _ensure_schema(path: Path, columns: list[str]) -> None:
+        with path.open(newline="") as handle:
+            reader = csv.DictReader(handle)
+            existing_columns = reader.fieldnames or []
+            if existing_columns == columns:
+                return
+            rows = list(reader)
+
+        backup_path = path.with_suffix(f".schema-{datetime.now().strftime('%H%M%S')}.bak")
+        path.replace(backup_path)
+        with path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({column: row.get(column, "") for column in columns})
+        logger.info("Live audit schema upgraded path={} backup={}", path, backup_path)
 
     @staticmethod
     def _normalize_row(row: Mapping[str, Any], columns: list[str]) -> dict[str, Any]:

@@ -20,7 +20,7 @@ load_dotenv()
 
 from src.core.logger import setup_logging
 import os
-setup_logging(log_level=os.environ.get("LOG_LEVEL", "INFO"), log_file="logs/algo_trade.log")
+setup_logging(log_level=os.environ.get("LOG_LEVEL", "DEBUG"), log_file="logs/algo_trade.log")
 
 from config.settings import StrategyConfig
 from src.core.enums import FillPolicy, TradingMode

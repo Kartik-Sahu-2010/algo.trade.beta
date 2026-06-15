@@ -137,7 +137,7 @@ def run_entry_with_return_to_range(
 
 
 def main() -> None:
-    setup_logging(log_level=os.environ.get("LOG_LEVEL", "INFO"), log_file="logs/algo_trade.log")
+    setup_logging(log_level=os.environ.get("LOG_LEVEL", "DEBUG"), log_file="logs/algo_trade.log")
     args = parse_args()
     signal = make_signal(args)
     executor, tick_store, order_client, audit = make_executor(args)

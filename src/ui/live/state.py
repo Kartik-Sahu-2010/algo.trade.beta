@@ -96,6 +96,9 @@ def init_live_form_defaults() -> None:
     set_default("live_place_target_order", saved.get("place_target_order"), cfg.place_target_order, bool)
     set_default("live_place_protective_stop", saved.get("place_protective_stop"), cfg.place_protective_stop, bool)
     set_default("live_use_stop_market", saved.get("use_stop_market"), cfg.use_stop_market, bool)
+    set_default("live_chart_previous_days", saved.get("chart_previous_days"), 0, int)
+    set_default("live_chart_refresh_seconds", saved.get("chart_refresh_seconds"), 30, int)
+    set_default("live_chart_reconcile_seconds", saved.get("chart_reconcile_seconds"), 60, int)
 
     st.session_state["_live_db_loaded"] = True
 
@@ -163,4 +166,7 @@ def live_state_values() -> dict[str, object]:
         "place_target_order": bool(st.session_state.get("live_place_target_order", True)),
         "place_protective_stop": bool(st.session_state.get("live_place_protective_stop", True)),
         "use_stop_market": bool(st.session_state.get("live_use_stop_market", True)),
+        "chart_previous_days": int(st.session_state.get("live_chart_previous_days", 0) or 0),
+        "chart_refresh_seconds": int(st.session_state.get("live_chart_refresh_seconds", 30) or 30),
+        "chart_reconcile_seconds": int(st.session_state.get("live_chart_reconcile_seconds", 60) or 60),
     }

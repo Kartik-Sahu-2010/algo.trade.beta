@@ -1,2 +1,0 @@
-[32m03:29:44[0m | [1mINFO    [0m | [36msrc.core.logger[0m:[36m80[0m | Logging initialised  level=INFO file=logs/algo_trade.log
-[32m03:29:45[0m | [1mINFO    [0m | [36m__main__[0m:[36m242[0m | Live worker subscribed tokens=[12953858, 12954114] symbols=['NIFTY2661623650CE', 'NIFTY2661623650PE']

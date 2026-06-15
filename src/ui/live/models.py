@@ -25,7 +25,15 @@ class LiveExecutionFormValues:
 
 
 @dataclass(frozen=True)
+class LiveChartFormValues:
+    previous_days: int
+    refresh_seconds: int
+    historical_reconcile_interval_seconds: int
+
+
+@dataclass(frozen=True)
 class LiveMonitorFormValues:
     mode: TradingMode
     common: BacktestFormValues
     execution: LiveExecutionFormValues
+    chart: LiveChartFormValues

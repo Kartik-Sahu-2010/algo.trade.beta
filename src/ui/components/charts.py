@@ -34,6 +34,12 @@ def _to_kolkata_wall_series(series: pd.Series) -> pd.Series:
         return timestamps.dt.tz_convert(_KOLKATA_TZ).dt.tz_localize(None)
     return timestamps
 
+
+def _to_lightweight_unix(value: object) -> int:
+    timestamp = _to_kolkata_wall_time(value)
+    return int(timestamp.value // 10**9)
+
+
 def _is_intraday(df: pd.DataFrame) -> bool:
     """True if the data has multiple candles per day."""
     if df.empty or "timestamp" not in df.columns:
@@ -150,7 +156,7 @@ def build_candlestick_chart(
     )
 
     if trades_df is not None and not trades_df.empty:
-        _add_trade_markers(fig, trades_df)
+        _add_trade_markers(fig, trades_df, df["timestamp"].max() if not df.empty else None)
 
     rb = _market_rangebreaks(df)
     fig.update_xaxes(rangebreaks=rb, showgrid=False)
@@ -164,7 +170,7 @@ def build_candlestick_chart(
     return fig
 
 
-def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame) -> None:
+def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame, chart_end: object = None) -> None:
     entries = trades_df.dropna(subset=["entry_time", "entry_price"])
     exits = trades_df.dropna(subset=["exit_time", "exit_price"])
 
@@ -181,18 +187,19 @@ def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame) -> None:
             row=1, col=1,
         )
         for _, row in entries.iterrows():
-            if row.get("exit_time") and row.get("stop_loss"):
+            line_end = row.get("exit_time") if pd.notna(row.get("exit_time")) else chart_end
+            if pd.notna(line_end) and pd.notna(row.get("stop_loss")):
                 fig.add_shape(
                     type="line",
-                    x0=row["entry_time"], x1=row["exit_time"],
+                    x0=row["entry_time"], x1=line_end,
                     y0=row["stop_loss"], y1=row["stop_loss"],
                     line=dict(color="red", width=1, dash="dash"),
                     row=1, col=1,
                 )
-            if row.get("exit_time") and row.get("target"):
+            if pd.notna(line_end) and pd.notna(row.get("target")):
                 fig.add_shape(
                     type="line",
-                    x0=row["entry_time"], x1=row["exit_time"],
+                    x0=row["entry_time"], x1=line_end,
                     y0=row["target"], y1=row["target"],
                     line=dict(color="green", width=1, dash="dash"),
                     row=1, col=1,
@@ -288,10 +295,7 @@ def render_lightweight_chart(
         if "exit_time" in trades_df.columns:
             trades_df["exit_time"] = _to_kolkata_wall_series(trades_df["exit_time"])
 
-    def _to_unix(ts: object) -> int:
-        return int(_to_kolkata_wall_time(ts).value // 10 ** 9)
-
-    df["_t"] = df["timestamp"].apply(_to_unix)
+    df["_t"] = df["timestamp"].apply(_to_lightweight_unix)
 
     ohlc_list = (
         df[["_t", "open", "high", "low", "close"]]
@@ -322,7 +326,7 @@ def render_lightweight_chart(
 
             if entry_ok and show_trades:
                 markers.append({
-                    "time":     _to_unix(tr["entry_time"]),
+                    "time":     _to_lightweight_unix(tr["entry_time"]),
                     "position": "belowBar",
                     "color":    "#2e7d32",
                     "shape":    "arrowUp",
@@ -332,7 +336,7 @@ def render_lightweight_chart(
             # SL dot — positioned belowBar at the same entry candle
             if entry_ok and show_sl and pd.notna(sl):
                 markers.append({
-                    "time":     _to_unix(tr["entry_time"]),
+                    "time":     _to_lightweight_unix(tr["entry_time"]),
                     "position": "belowBar",
                     "color":    "#e53935",
                     "shape":    "circle",
@@ -342,7 +346,7 @@ def render_lightweight_chart(
             # Target dot — positioned aboveBar at the same entry candle
             if entry_ok and show_target and pd.notna(tgt):
                 markers.append({
-                    "time":     _to_unix(tr["entry_time"]),
+                    "time":     _to_lightweight_unix(tr["entry_time"]),
                     "position": "aboveBar",
                     "color":    "#43a047",
                     "shape":    "circle",
@@ -351,7 +355,7 @@ def render_lightweight_chart(
                 })
             if exit_ok and show_trades:
                 markers.append({
-                    "time":     _to_unix(tr["exit_time"]),
+                    "time":     _to_lightweight_unix(tr["exit_time"]),
                     "position": "aboveBar",
                     "color":    "#1565c0" if pnl > 0 else "#c62828",
                     "shape":    "arrowDown",

@@ -15,7 +15,7 @@ if str(_ROOT) not in sys.path:
 
 from src.core.logger import setup_logging
 setup_logging(
-    log_level=os.environ.get("LOG_LEVEL", "INFO"),
+    log_level=os.environ.get("LOG_LEVEL", "DEBUG"),
     log_file=os.environ.get("LOG_FILE", "logs/algo_trade.log"),
 )
 

@@ -26,7 +26,7 @@ _CONFIGURED = False
 
 
 def setup_logging(
-    log_level: str = "INFO",
+    log_level: str = "DEBUG",
     log_file: Optional[str] = "logs/algo_trade.log",
     json_logs: bool = False,
 ) -> None:
@@ -91,6 +91,6 @@ def get_logger(name: str):
 
 
 # Auto-configure with environment defaults when imported
-_env_level = os.environ.get("LOG_LEVEL", "INFO")
+_env_level = os.environ.get("LOG_LEVEL", "DEBUG")
 _env_file = os.environ.get("LOG_FILE", "logs/algo_trade.log")
 setup_logging(log_level=_env_level, log_file=_env_file)

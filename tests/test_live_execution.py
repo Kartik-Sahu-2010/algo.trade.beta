@@ -54,6 +54,7 @@ def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
         order_checks_per_second=20,
         entry_order_timeout_seconds=0.02,
         exit_timeout_seconds=0.02,
+        max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
     )
     defaults.update(kwargs)
@@ -142,7 +143,7 @@ class TestLatestTickStore:
         thread = Thread(
             target=lambda: result_holder.setdefault(
                 "result",
-                store.wait_for_match(12345, lambda tick: tick.executable_buy_price <= 156.5, 0.5, 10, 5),
+                store.wait_for_match(12345, lambda tick: tick.executable_buy_price <= 156.5, 0.5, 10, 10**9),
             )
         )
         thread.start()
@@ -184,6 +185,17 @@ class TestLiveSignalExecutor:
         assert result.trade.target == pytest.approx(185.0)
         assert [request.order_type for request in order_client.requests] == ["LIMIT", "LIMIT", "SL-M"]
         assert order_client.requests[0].price == pytest.approx(154.0)
+
+        order_rows = _order_rows(tmp_path)
+        entry_row = next(row for row in order_rows if row["order_role"] == "ENTRY")
+        stop_row = next(row for row in order_rows if row["order_role"] == "STOP")
+        assert entry_row["candle_time"] == "2026-06-15T10:00:00+05:30"
+        assert entry_row["strategy_entry"] == "155.0"
+        assert entry_row["entry_cap"] == "156.5"
+        assert entry_row["live_buy_price"] == "154.0"
+        assert entry_row["stop_loss"] == "145.0"
+        assert entry_row["target_price"] == "185.0"
+        assert stop_row["target_order_id"]
 
     def test_entry_order_exception_writes_order_and_failure_audit(self, tmp_path):
         tick_store = LatestTickStore()

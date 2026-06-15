@@ -5,8 +5,9 @@ from datetime import date, datetime
 import pandas as pd
 import pytz
 
-from scripts.run_live_session import resolve_instruments
-from src.engine.live_candles import LiveInstrument, build_candle_rows
+from scripts.run_live_session import _tick_timestamp, resolve_instruments
+from src.engine.live_candles import HistoricalCandleReconciler, LiveInstrument, WebSocketCandleBuilder, build_candle_rows, candle_start_for_time, reconcile_interval_seconds
+from src.engine.live_models import MarketTick
 
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -46,6 +47,23 @@ class FakeKiteForWorker:
                 }
             ]
         )
+
+
+class FakeHistoricalClient:
+    def __init__(self) -> None:
+        self.calls = []
+
+    def historical_data(self, instrument_token, from_date, to_date, interval, oi=True):
+        self.calls.append(
+            {
+                "instrument_token": instrument_token,
+                "from_date": from_date,
+                "to_date": to_date,
+                "interval": interval,
+                "oi": oi,
+            }
+        )
+        return []
 
 
 def test_resolve_instruments_subscribes_ce_and_pe_for_both():
@@ -109,5 +127,80 @@ def test_build_candle_rows_keeps_only_closed_candles():
     rows = build_candle_rows(raw_candles, subscription, "3minute", reconcile_time)
 
     assert len(rows) == 1
+    assert rows[0]["source"] == "KITE_HISTORICAL_RECONCILE"
     assert rows[0]["timestamp"] == "2026-06-15T09:15:00+05:30"
     assert rows[0]["close"] == 108.0
+
+
+def test_candle_start_for_time_aligns_to_nse_session():
+    assert candle_start_for_time(IST.localize(datetime(2026, 6, 15, 9, 19, 59)), "3minute").isoformat() == "2026-06-15T09:18:00+05:30"
+    assert candle_start_for_time(IST.localize(datetime(2026, 6, 15, 9, 24, 0)), "5minute").isoformat() == "2026-06-15T09:20:00+05:30"
+
+
+def test_websocket_candle_builder_emits_when_next_candle_starts():
+    subscription = LiveInstrument(111, "NIFTY26JUN25000CE", "NFO", "CE")
+    builder = WebSocketCandleBuilder([subscription], "3minute")
+
+    assert builder.update(
+        MarketTick(
+            instrument_token=111,
+            symbol=subscription.tradingsymbol,
+            last_price=100.0,
+            timestamp=IST.localize(datetime(2026, 6, 15, 9, 15, 5)),
+            volume=1000,
+        )
+    ) == []
+    assert builder.update(
+        MarketTick(
+            instrument_token=111,
+            symbol=subscription.tradingsymbol,
+            last_price=106.0,
+            timestamp=IST.localize(datetime(2026, 6, 15, 9, 17, 58)),
+            volume=1225,
+        )
+    ) == []
+
+    rows = builder.update(
+        MarketTick(
+            instrument_token=111,
+            symbol=subscription.tradingsymbol,
+            last_price=103.0,
+            timestamp=IST.localize(datetime(2026, 6, 15, 9, 18, 1)),
+            volume=1300,
+        )
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["source"] == "WEBSOCKET_TICKS"
+    assert rows[0]["timestamp"] == "2026-06-15T09:15:00+05:30"
+    assert rows[0]["open"] == 100.0
+    assert rows[0]["high"] == 106.0
+    assert rows[0]["low"] == 100.0
+    assert rows[0]["close"] == 106.0
+    assert rows[0]["volume"] == 225.0
+
+
+def test_tick_timestamp_treats_naive_kite_timestamp_as_ist():
+    timestamp = _tick_timestamp({"exchange_timestamp": datetime(2026, 6, 15, 9, 39, 4)})
+
+    assert timestamp.isoformat() == "2026-06-15T09:39:04+05:30"
+
+
+def test_reconcile_interval_seconds_follows_timeframe():
+    assert reconcile_interval_seconds("minute") == 60
+    assert reconcile_interval_seconds("3minute") == 180
+    assert reconcile_interval_seconds("5minute") == 300
+
+
+def test_historical_reconciler_uses_three_day_default_lookback():
+    client = FakeHistoricalClient()
+    reconciler = HistoricalCandleReconciler(client)
+    subscription = LiveInstrument(111, "NIFTY26JUN25000CE", "NFO", "CE")
+    reconcile_time = IST.localize(datetime(2026, 6, 15, 9, 20, 30))
+
+    result = reconciler.reconcile([subscription], "3minute", reconcile_time=reconcile_time)
+
+    assert result.candle_count == 0
+    assert client.calls[0]["from_date"].isoformat() == "2026-06-12T09:15:00+05:30"
+    assert client.calls[0]["to_date"] == reconcile_time
+    assert client.calls[0]["interval"] == "3minute"

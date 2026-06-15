@@ -64,13 +64,28 @@ class LiveStrategyRunner:
     ) -> list[LiveExecutionResult]:
         current_reconcile_time = reconcile_time or ist_now()
         results: list[LiveExecutionResult] = []
+        logger.debug(
+            "Live strategy snapshot processing started rows={} instruments={} reconcile_time={}",
+            len(rows),
+            len(self._runtimes),
+            current_reconcile_time.isoformat(),
+        )
 
         for token, runtime in self._runtimes.items():
             df = self._prepared_dataframe(rows, token, runtime.strategy_config)
             if df.empty:
+                logger.debug(
+                    "Live strategy snapshot skipped empty dataframe symbol={} token={}",
+                    runtime.instrument.tradingsymbol,
+                    token,
+                )
                 continue
             results.extend(self._process_instrument(runtime, df, current_reconcile_time))
 
+        logger.debug(
+            "Live strategy snapshot processing completed results={}",
+            [result.status for result in results],
+        )
         return results
 
     def _process_instrument(
@@ -83,8 +98,18 @@ class LiveStrategyRunner:
         execute_signals = runtime.warmed_up
         processed = 0
         errors = 0
+        candidate_indices = self._candidate_indices(runtime, df)
+        logger.info(
+            "Live strategy instrument processing symbol={} token={} rows={} candidates={} warmed_up={} last_processed={}",
+            runtime.instrument.tradingsymbol,
+            runtime.instrument.instrument_token,
+            len(df),
+            len(candidate_indices),
+            runtime.warmed_up,
+            runtime.last_processed_candle_at.isoformat() if runtime.last_processed_candle_at else "",
+        )
 
-        for idx in self._candidate_indices(runtime, df):
+        for idx in candidate_indices:
             row = df.iloc[idx]
             candle_time = to_ist(row["timestamp"].to_pydatetime() if hasattr(row["timestamp"], "to_pydatetime") else row["timestamp"])
             self._audit_candle(runtime, row, reconcile_time)
@@ -116,6 +141,16 @@ class LiveStrategyRunner:
 
             if not signal or not signal.is_entry:
                 continue
+            logger.info(
+                "Live strategy signal emitted symbol={} token={} candle_time={} entry={} stop={} target={} execute_signals={}",
+                signal.symbol,
+                runtime.instrument.instrument_token,
+                signal.timestamp.isoformat(),
+                signal.entry_price,
+                signal.stop_loss,
+                signal.target,
+                execute_signals,
+            )
             if not execute_signals:
                 self._audit_warmup_signal(runtime, signal, reconcile_time)
                 continue
@@ -217,6 +252,14 @@ class LiveStrategyRunner:
                 "last_signal_reason": result.reason,
             }
         )
+        logger.info(
+            "Live signal execution result symbol={} candle_time={} status={} reason={} trade_id={}",
+            signal.symbol,
+            candle_time.isoformat(),
+            result.status,
+            result.reason,
+            result.trade_id,
+        )
 
         if result.status == "OPEN" and result.trade is not None and self._start_exit_monitor:
             self._start_monitor_thread(runtime, result.trade)
@@ -259,6 +302,12 @@ class LiveStrategyRunner:
 
         runtime.monitor_thread = Thread(target=monitor, name=f"live-exit-monitor-{runtime.instrument.instrument_token}", daemon=True)
         runtime.monitor_thread.start()
+        logger.info(
+            "Live exit monitor thread started symbol={} token={} trade_id={}",
+            runtime.instrument.tradingsymbol,
+            runtime.instrument.instrument_token,
+            trade.trade_id,
+        )
 
     def _candidate_indices(self, runtime: LiveInstrumentRuntime, df: pd.DataFrame) -> list[int]:
         if runtime.last_processed_candle_at is None:
@@ -306,7 +355,7 @@ class LiveStrategyRunner:
                 "session_id": runtime.executor.session_id,
                 "mode": runtime.strategy_config.mode.value,
                 "candle_time": row["timestamp"],
-                "source": "KITE_HISTORICAL_RECONCILE",
+                "source": row.get("source", "KITE_HISTORICAL_RECONCILE"),
                 "symbol": runtime.instrument.tradingsymbol,
                 "instrument_token": runtime.instrument.instrument_token,
                 "strategy_key": runtime.strategy_config.strategy_key,

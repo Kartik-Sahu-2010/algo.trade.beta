@@ -7,7 +7,6 @@ and stops it, but trading/session state survives Streamlit page reruns.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import signal
@@ -15,6 +14,7 @@ import sys
 import time
 from datetime import date, datetime
 from pathlib import Path
+from queue import Empty, Full, Queue
 from threading import Event, Lock
 from typing import Any
 
@@ -27,11 +27,18 @@ from dotenv import load_dotenv
 from config.settings import AppSettings, KiteSettings, LiveExecutionConfig, StrategyConfig
 from src.core.enums import FillPolicy, TradingMode
 from src.core.logger import get_logger, setup_logging
-from src.core.time_utils import ist_now, to_ist
+from src.core.time_utils import ist_now, make_ist, to_ist
 from src.engine.live_audit import LiveCsvAuditLogger
-from src.engine.live_candles import DEFAULT_RECONCILE_INTERVAL_SECONDS, HistoricalCandleReconciler, LiveInstrument
+from src.engine.live_candles import (
+    DEFAULT_CANDLE_LOOKBACK_DAYS,
+    HistoricalCandleReconciler,
+    LiveInstrument,
+    WebSocketCandleBuilder,
+    reconcile_interval_seconds as candle_reconcile_interval_seconds,
+)
 from src.engine.fake_order_client import FakeLiveOrderClient
 from src.engine.live_execution import LatestTickStore, LiveSignalExecutor
+from src.engine.live_io import QueuedCsvAppendWriter, QueuedCsvSnapshotWriter, QueuedJsonSnapshotWriter
 from src.engine.live_models import MarketTick
 from src.engine.live_order_client import KiteOrderClient
 from src.engine.live_strategy_runner import LiveInstrumentRuntime, LiveStrategyRunner
@@ -46,6 +53,8 @@ class StatusWriter:
         self.session_id = session_id
         self.mode = mode
         self._lock = Lock()
+        self._writer = QueuedJsonSnapshotWriter(status_path, name="live-status-writer")
+        self._last_tick_status_write_at = 0.0
         self._state: dict[str, Any] = {
             "session_id": session_id,
             "mode": mode.value,
@@ -67,10 +76,8 @@ class StatusWriter:
         with self._lock:
             self._state.update(updates)
             self._state["updated_at"] = ist_now().isoformat()
-            self.status_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.status_path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(self._state, indent=2, default=str))
-            tmp_path.replace(self.status_path)
+            snapshot = dict(self._state)
+        self._writer.write(snapshot)
 
     def current_status(self) -> str:
         with self._lock:
@@ -79,7 +86,23 @@ class StatusWriter:
     def increment_tick(self, tick_time: str) -> None:
         with self._lock:
             tick_count = int(self._state.get("tick_count", 0)) + 1
-        self.update(tick_count=tick_count, last_tick_at=tick_time, status="RUNNING")
+            self._state.update(
+                {
+                    "tick_count": tick_count,
+                    "last_tick_at": tick_time,
+                    "status": "RUNNING",
+                    "updated_at": ist_now().isoformat(),
+                }
+            )
+            current_time = time.monotonic()
+            if current_time - self._last_tick_status_write_at < 1.0:
+                return
+            self._last_tick_status_write_at = current_time
+            snapshot = dict(self._state)
+        self._writer.write(snapshot)
+
+    def close(self) -> None:
+        self._writer.close()
 
 
 class TickCsvWriter:
@@ -87,22 +110,19 @@ class TickCsvWriter:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._lock = Lock()
+        self._writer = QueuedCsvAppendWriter(path, self.columns, name="live-tick-csv-writer")
 
     def write(self, row: dict[str, Any]) -> None:
-        with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            write_header = not self.path.exists() or self.path.stat().st_size == 0
-            with self.path.open("a", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=self.columns, extrasaction="ignore")
-                if write_header:
-                    writer.writeheader()
-                writer.writerow({column: row.get(column, "") for column in self.columns})
+        self._writer.write(row)
+
+    def close(self) -> None:
+        self._writer.close()
 
 
 class CandleSnapshotWriter:
     columns = [
         "reconcile_time",
+        "source",
         "instrument_token",
         "symbol",
         "timestamp",
@@ -116,18 +136,65 @@ class CandleSnapshotWriter:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._lock = Lock()
+        self._writer = QueuedCsvSnapshotWriter(path, self.columns, name="live-candle-snapshot-writer")
 
     def write_snapshot(self, rows: list[dict[str, Any]]) -> None:
-        with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.path.with_suffix(".tmp")
-            with tmp_path.open("w", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=self.columns, extrasaction="ignore")
-                writer.writeheader()
-                for row in rows:
-                    writer.writerow({column: row.get(column, "") for column in self.columns})
-            tmp_path.replace(self.path)
+        self._writer.write_snapshot(rows)
+
+    def close(self) -> None:
+        self._writer.close()
+
+
+def _candle_key(row: dict[str, Any]) -> tuple[int, str]:
+    return int(row.get("instrument_token") or 0), str(row.get("timestamp") or "")
+
+
+def _merge_candle_rows(
+    rows_by_key: dict[tuple[int, str], dict[str, Any]],
+    rows: list[dict[str, Any]],
+    *,
+    replace_historical: bool,
+) -> None:
+    for row in rows:
+        key = _candle_key(row)
+        if key[0] <= 0 or not key[1]:
+            continue
+        existing = rows_by_key.get(key)
+        if not replace_historical and existing and existing.get("source") == "KITE_HISTORICAL_RECONCILE":
+            continue
+        rows_by_key[key] = dict(row)
+
+
+def _sorted_candle_rows(rows_by_key: dict[tuple[int, str], dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(rows_by_key.values(), key=lambda row: (str(row.get("symbol", "")), str(row.get("timestamp", ""))))
+
+
+def _candle_period(rows: list[dict[str, Any]]) -> tuple[str, str]:
+    timestamps = [str(row.get("timestamp", "")) for row in rows if row.get("timestamp")]
+    if not timestamps:
+        return "", ""
+    return min(timestamps), max(timestamps)
+
+
+def _drain_socket_candle_queue(queue: Queue[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    while True:
+        try:
+            rows.append(queue.get_nowait())
+        except Empty:
+            return rows
+
+
+def _close_worker_io(
+    status: StatusWriter,
+    tick_writer: TickCsvWriter,
+    candle_writer: CandleSnapshotWriter,
+    audit: LiveCsvAuditLogger,
+) -> None:
+    audit.close()
+    tick_writer.close()
+    candle_writer.close()
+    status.close()
 
 
 def parse_args() -> argparse.Namespace:
@@ -141,6 +208,46 @@ def parse_args() -> argparse.Namespace:
 
 def load_config(path: str | Path) -> dict[str, Any]:
     return json.loads(Path(path).read_text())
+
+
+def _log_worker_config_summary(config: dict[str, Any], mode: TradingMode, session_id: str) -> None:
+    common = config.get("common", {})
+    execution = config.get("execution", {})
+    logger.info(
+        "Live worker config loaded session_id={} mode={} strategy={} asset_type={} symbol={} exchange={} timeframe={} option={} qty={} max_trades={} audit_dir={}",
+        session_id,
+        mode.value,
+        common.get("strategy_key"),
+        common.get("asset_type"),
+        common.get("symbol"),
+        common.get("exchange"),
+        common.get("timeframe"),
+        {
+            "underlying": common.get("opt_underlying"),
+            "expiry": str(common.get("opt_expiry", "")),
+            "strike": common.get("opt_strike"),
+            "type": common.get("opt_type"),
+        }
+        if common.get("asset_type") == "Option"
+        else "",
+        common.get("effective_qty") or common.get("qty"),
+        common.get("max_trades"),
+        execution.get("audit_log_dir"),
+    )
+    logger.debug(
+        "Live worker execution config session_id={} entry_bandwidth={} entry_wait={} order_poll={} entry_order_timeout={} exit_timeout={} tick_watchdog_ms={} max_tick_age={} target_order={} protective_stop={} stop_market={}",
+        session_id,
+        execution.get("entry_bandwidth_points"),
+        execution.get("entry_wait_timeout_seconds"),
+        execution.get("order_checks_per_second"),
+        execution.get("entry_order_timeout_seconds"),
+        execution.get("exit_timeout_seconds"),
+        execution.get("price_check_interval_ms"),
+        execution.get("max_tick_age_seconds"),
+        execution.get("place_target_order"),
+        execution.get("place_protective_stop"),
+        execution.get("use_stop_market"),
+    )
 
 
 def log_worker_failure(
@@ -226,6 +333,8 @@ def resolve_instruments(kite: Any, config: dict[str, Any]) -> list[LiveInstrumen
 def _tick_timestamp(raw: dict[str, Any]) -> datetime:
     value = raw.get("exchange_timestamp") or raw.get("last_trade_time")
     if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return make_ist(value)
         return to_ist(value)
     return ist_now()
 
@@ -357,10 +466,19 @@ def _build_strategy_runner(
 
 def run_worker(args: argparse.Namespace) -> int:
     load_dotenv(override=True)
-    setup_logging(log_level=os.environ.get("LOG_LEVEL", "INFO"), log_file=os.environ.get("LOG_FILE", "logs/algo_trade.log"))
+    setup_logging(log_level=os.environ.get("LOG_LEVEL", "DEBUG"), log_file=os.environ.get("LOG_FILE", "logs/algo_trade.log"))
+    logger.info(
+        "Live worker process starting session_id={} pid={} config={} status_path={} tick_log_path={}",
+        args.session_id,
+        os.getpid(),
+        args.config,
+        args.status_path,
+        args.tick_log_path,
+    )
 
     config = load_config(args.config)
     mode = TradingMode(str(config.get("mode", TradingMode.PAPER.value)))
+    _log_worker_config_summary(config, mode, args.session_id)
     status = StatusWriter(Path(args.status_path), args.session_id, mode)
     tick_writer = TickCsvWriter(Path(args.tick_log_path))
     candle_writer = CandleSnapshotWriter(Path(args.tick_log_path).with_name("candles.csv"))
@@ -369,8 +487,10 @@ def run_worker(args: argparse.Namespace) -> int:
     audit = LiveCsvAuditLogger(live_config.audit_log_dir, async_write=True)
     tick_store = LatestTickStore()
     status.update(config_path=str(args.config), message="Loading Kite credentials")
+    logger.debug("Live worker status writer initialised path={}", args.status_path)
 
     if mode == TradingMode.LIVE and os.environ.get("ENABLE_LIVE_TRADING", "false").lower() != "true":
+        logger.error("LIVE worker blocked because ENABLE_LIVE_TRADING is not true session_id={}", args.session_id)
         status.update(status="ERROR", message="ENABLE_LIVE_TRADING=true is required for LIVE worker")
         log_worker_failure(
             audit,
@@ -381,11 +501,17 @@ def run_worker(args: argparse.Namespace) -> int:
             message="ENABLE_LIVE_TRADING=true is required for LIVE worker",
             recovery_action="Use PAPER mode or explicitly enable live trading in environment after manual verification",
         )
-        audit.close()
+        _close_worker_io(status, tick_writer, candle_writer, audit)
         return 2
 
     kite_settings = KiteSettings()
     if not kite_settings.api_key or not kite_settings.access_token:
+        logger.error(
+            "Kite credentials missing session_id={} api_key_present={} access_token_present={}",
+            args.session_id,
+            bool(kite_settings.api_key),
+            bool(kite_settings.access_token),
+        )
         status.update(status="ERROR", message="KITE_API_KEY and KITE_ACCESS_TOKEN are required")
         log_worker_failure(
             audit,
@@ -396,12 +522,13 @@ def run_worker(args: argparse.Namespace) -> int:
             message="KITE_API_KEY and KITE_ACCESS_TOKEN are required",
             recovery_action="Refresh Kite access token and restart the worker",
         )
-        audit.close()
+        _close_worker_io(status, tick_writer, candle_writer, audit)
         return 2
 
     try:
         from kiteconnect import KiteConnect, KiteTicker  # type: ignore
     except ImportError as exc:
+        logger.exception("kiteconnect import failed")
         status.update(status="ERROR", message="kiteconnect is not installed")
         log_worker_failure(
             audit,
@@ -412,14 +539,16 @@ def run_worker(args: argparse.Namespace) -> int:
             exc=exc,
             recovery_action="Install dependencies from requirements.txt and restart the worker",
         )
-        audit.close()
+        _close_worker_io(status, tick_writer, candle_writer, audit)
         return 2
 
     kite = KiteConnect(api_key=kite_settings.api_key)
     kite.set_access_token(kite_settings.access_token)
+    logger.info("Kite client initialised session_id={} api_key_present={} access_token_present={}", args.session_id, bool(kite_settings.api_key), bool(kite_settings.access_token))
     try:
         subscriptions = resolve_instruments(kite, config)
     except Exception as exc:
+        logger.exception("Instrument resolution failed session_id={}", args.session_id)
         status.update(status="ERROR", message=str(exc))
         log_worker_failure(
             audit,
@@ -430,16 +559,44 @@ def run_worker(args: argparse.Namespace) -> int:
             exc=exc,
             recovery_action="Check symbol/expiry/strike/exchange in the Live Monitor left panel and restart",
         )
-        audit.close()
+        _close_worker_io(status, tick_writer, candle_writer, audit)
         return 2
 
     tokens = [subscription.instrument_token for subscription in subscriptions]
     by_token = {subscription.instrument_token: subscription for subscription in subscriptions}
+    logger.info(
+        "Live worker instruments resolved session_id={} subscriptions={}",
+        args.session_id,
+        [
+            {
+                "token": subscription.instrument_token,
+                "symbol": subscription.tradingsymbol,
+                "exchange": subscription.exchange,
+                "option_type": subscription.option_type,
+            }
+            for subscription in subscriptions
+        ],
+    )
     common_config = config.get("common", {})
     execution_config = config.get("execution", {})
     interval = str(common_config.get("timeframe", "3minute"))
-    reconcile_interval_seconds = float(execution_config.get("historical_reconcile_interval_seconds", DEFAULT_RECONCILE_INTERVAL_SECONDS))
+    reconcile_interval = float(
+        execution_config.get("historical_reconcile_interval_seconds")
+        or candle_reconcile_interval_seconds(interval)
+    )
+    candle_lookback_days = int(execution_config.get("candle_lookback_days", DEFAULT_CANDLE_LOOKBACK_DAYS))
+    logger.info(
+        "Live candle settings session_id={} interval={} reconcile_interval_seconds={} lookback_days={}",
+        args.session_id,
+        interval,
+        reconcile_interval,
+        candle_lookback_days,
+    )
     reconciler = HistoricalCandleReconciler(kite)
+    socket_candle_builder = WebSocketCandleBuilder(subscriptions, interval)
+    socket_candle_queue: Queue[dict[str, Any]] = Queue(maxsize=1000)
+    candle_rows_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    initial_reconcile_done = False
     strategy_runner = _build_strategy_runner(
         kite,
         app_settings,
@@ -457,7 +614,9 @@ def run_worker(args: argparse.Namespace) -> int:
         subscribed_tokens=tokens,
         symbols=[subscription.tradingsymbol for subscription in subscriptions],
         candle_path=str(Path(args.tick_log_path).with_name("candles.csv")),
-        reconcile_interval_seconds=reconcile_interval_seconds,
+        reconcile_interval_seconds=reconcile_interval,
+        candle_lookback_days=candle_lookback_days,
+        candle_timeframe=interval,
         message="Connecting KiteTicker",
     )
 
@@ -465,6 +624,7 @@ def run_worker(args: argparse.Namespace) -> int:
     ticker = KiteTicker(kite_settings.api_key, kite_settings.access_token)
 
     def stop_worker(signum=None, frame=None) -> None:
+        logger.warning("Live worker stop requested session_id={} signal={}", args.session_id, signum)
         status.update(status="STOPPING", message="Stop requested")
         stop_event.set()
         try:
@@ -474,9 +634,13 @@ def run_worker(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGTERM, stop_worker)
     signal.signal(signal.SIGINT, stop_worker)
+    last_tick_batch_log_at = 0.0
+    tick_batches_since_log = 0
+    ticks_since_log = 0
 
     def on_connect(ws, response) -> None:
         try:
+            logger.info("WebSocket connected session_id={} response={}", args.session_id, response)
             ws.subscribe(tokens)
             ws.set_mode(ws.MODE_FULL, tokens)
             status.update(status="RUNNING", message="Subscribed to Kite WebSocket ticks")
@@ -496,6 +660,21 @@ def run_worker(args: argparse.Namespace) -> int:
             stop_event.set()
 
     def on_ticks(ws, ticks) -> None:
+        nonlocal last_tick_batch_log_at, tick_batches_since_log, ticks_since_log
+        tick_batches_since_log += 1
+        ticks_since_log += len(ticks)
+        current_log_time = time.monotonic()
+        if current_log_time - last_tick_batch_log_at >= 5.0:
+            logger.debug(
+                "WebSocket tick summary session_id={} batches={} ticks={} socket_candle_queue_size={}",
+                args.session_id,
+                tick_batches_since_log,
+                ticks_since_log,
+                socket_candle_queue.qsize(),
+            )
+            last_tick_batch_log_at = current_log_time
+            tick_batches_since_log = 0
+            ticks_since_log = 0
         for raw in ticks:
             try:
                 token = int(raw.get("instrument_token") or 0)
@@ -515,17 +694,30 @@ def run_worker(args: argparse.Namespace) -> int:
                     "volume": float(raw.get("volume_traded") or raw.get("volume") or 0.0),
                 }
                 tick_writer.write(row)
-                tick_store.update(
-                    MarketTick(
-                        instrument_token=token,
-                        symbol=subscription.tradingsymbol,
-                        last_price=float(row["last_price"]),
-                        timestamp=ts,
-                        best_bid=best_bid or None,
-                        best_ask=best_ask or None,
-                        volume=float(row["volume"] or 0.0),
-                    )
+                tick = MarketTick(
+                    instrument_token=token,
+                    symbol=subscription.tradingsymbol,
+                    last_price=float(row["last_price"]),
+                    timestamp=ts,
+                    best_bid=best_bid or None,
+                    best_ask=best_ask or None,
+                    volume=float(row["volume"] or 0.0),
                 )
+                tick_store.update(tick)
+                for candle_row in socket_candle_builder.update(tick):
+                    try:
+                        socket_candle_queue.put_nowait(candle_row)
+                        logger.info(
+                            "Socket closed candle queued session_id={} symbol={} token={} candle_time={} close={} queue_size={}",
+                            args.session_id,
+                            candle_row.get("symbol"),
+                            candle_row.get("instrument_token"),
+                            candle_row.get("timestamp"),
+                            candle_row.get("close"),
+                            socket_candle_queue.qsize(),
+                        )
+                    except Full:
+                        logger.error("Socket candle queue full; dropping closed candle {}", candle_row.get("timestamp"))
                 status.increment_tick(ts.isoformat())
             except Exception as exc:
                 logger.exception("Tick handling failed: {}", exc)
@@ -541,6 +733,7 @@ def run_worker(args: argparse.Namespace) -> int:
                 )
 
     def on_close(ws, code, reason) -> None:
+        logger.warning("WebSocket closed session_id={} code={} reason={} stop_requested={}", args.session_id, code, reason, stop_event.is_set())
         if not stop_event.is_set():
             status.update(status="DISCONNECTED", message=f"WebSocket closed: {code} {reason}")
             log_worker_failure(
@@ -555,6 +748,7 @@ def run_worker(args: argparse.Namespace) -> int:
             )
 
     def on_error(ws, code, reason) -> None:
+        logger.error("WebSocket error session_id={} code={} reason={}", args.session_id, code, reason)
         status.update(status="ERROR", message=f"WebSocket error: {code} {reason}")
         log_worker_failure(
             audit,
@@ -572,22 +766,43 @@ def run_worker(args: argparse.Namespace) -> int:
     ticker.on_error = on_error
 
     try:
+        logger.info("Connecting KiteTicker session_id={} tokens={}", args.session_id, tokens)
         ticker.connect(threaded=True)
         next_reconcile_at = 0.0
         while not stop_event.is_set():
             current_time = time.monotonic()
             if current_time >= next_reconcile_at:
                 try:
-                    result = reconciler.reconcile(subscriptions, interval)
-                    candle_writer.write_snapshot(result.rows)
-                    execution_results = strategy_runner.process_snapshot(result.rows, result.reconcile_time)
+                    result = reconciler.reconcile(
+                        subscriptions,
+                        interval,
+                        lookback_days=candle_lookback_days,
+                    )
+                    _merge_candle_rows(candle_rows_by_key, result.rows, replace_historical=True)
+                    snapshot_rows = _sorted_candle_rows(candle_rows_by_key)
+                    first_candle_at, last_candle_at = _candle_period(snapshot_rows)
+                    candle_writer.write_snapshot(snapshot_rows)
+                    execution_results = strategy_runner.process_snapshot(snapshot_rows, result.reconcile_time)
+                    initial_reconcile_done = True
                     status.update(
                         status="RUNNING",
-                        candle_count=result.candle_count,
-                        last_candle_at=result.last_candle_at,
+                        candle_count=len(snapshot_rows),
+                        first_candle_at=first_candle_at,
+                        last_candle_at=last_candle_at,
                         last_reconcile_at=result.reconcile_time.isoformat(),
+                        candle_source="KITE_HISTORICAL_RECONCILE",
+                        candle_timeframe=interval,
+                        candle_lookback_days=candle_lookback_days,
                         last_execution_results=[item.status for item in execution_results],
                         message="Historical candles reconciled and strategy runner processed closed candles",
+                    )
+                    logger.info(
+                        "Historical reconcile processed session_id={} rows={} first={} last={} execution_results={}",
+                        args.session_id,
+                        len(snapshot_rows),
+                        first_candle_at,
+                        last_candle_at,
+                        [item.status for item in execution_results],
                     )
                 except Exception as exc:
                     status.update(last_reconcile_error=str(exc), message="Historical candle reconciliation failed")
@@ -601,7 +816,47 @@ def run_worker(args: argparse.Namespace) -> int:
                         exc=exc,
                         recovery_action="Worker continues; check Kite historical API, candle CSV, and strategy audit rows",
                     )
-                next_reconcile_at = current_time + reconcile_interval_seconds
+                next_reconcile_at = current_time + reconcile_interval
+
+            socket_rows = _drain_socket_candle_queue(socket_candle_queue)
+            if socket_rows:
+                _merge_candle_rows(candle_rows_by_key, socket_rows, replace_historical=False)
+                snapshot_rows = _sorted_candle_rows(candle_rows_by_key)
+                first_candle_at, last_candle_at = _candle_period(snapshot_rows)
+                socket_first_at, socket_last_at = _candle_period(socket_rows)
+                candle_writer.write_snapshot(snapshot_rows)
+                execution_results = (
+                    strategy_runner.process_snapshot(snapshot_rows, ist_now())
+                    if initial_reconcile_done
+                    else []
+                )
+                status.update(
+                    status="RUNNING",
+                    candle_count=len(snapshot_rows),
+                    first_candle_at=first_candle_at,
+                    last_candle_at=last_candle_at,
+                    last_socket_candle_at=socket_last_at,
+                    last_socket_candle_batch_from=socket_first_at,
+                    candle_source="WEBSOCKET_TICKS",
+                    candle_timeframe=interval,
+                    candle_lookback_days=candle_lookback_days,
+                    last_execution_results=[item.status for item in execution_results],
+                    message=(
+                        "WebSocket closed candle written and strategy runner processed snapshot"
+                        if initial_reconcile_done
+                        else "WebSocket closed candle written; waiting for historical warmup before strategy execution"
+                    ),
+                )
+                logger.info(
+                    "Socket candle batch processed session_id={} socket_rows={} snapshot_rows={} socket_from={} socket_to={} execution_results={} warmed_up={}",
+                    args.session_id,
+                    len(socket_rows),
+                    len(snapshot_rows),
+                    socket_first_at,
+                    socket_last_at,
+                    [item.status for item in execution_results],
+                    initial_reconcile_done,
+                )
             status.update(heartbeat_at=ist_now().isoformat())
             time.sleep(1)
     except Exception as exc:
@@ -618,11 +873,14 @@ def run_worker(args: argparse.Namespace) -> int:
         )
         return 1
     finally:
-        audit.close()
         if status.current_status() == "ERROR":
             status.update(stopped_at=ist_now().isoformat(), message="Worker stopped after error")
+            logger.error("Live worker stopping after ERROR session_id={}", args.session_id)
         else:
             status.update(status="STOPPED", stopped_at=ist_now().isoformat(), message="Worker stopped")
+            logger.info("Live worker stopping cleanly session_id={}", args.session_id)
+        _close_worker_io(status, tick_writer, candle_writer, audit)
+        logger.info("Live worker I/O closed session_id={}", args.session_id)
 
     return 0
 

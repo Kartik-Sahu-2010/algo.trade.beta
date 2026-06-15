@@ -18,7 +18,7 @@ from src.ui.backtest.data import (
 )
 from src.ui.backtest.models import BacktestFormValues
 from src.ui.backtest.sidebar_components import render_kite_status, sidebar_heading
-from src.ui.live.models import LiveExecutionFormValues, LiveMonitorFormValues
+from src.ui.live.models import LiveChartFormValues, LiveExecutionFormValues, LiveMonitorFormValues
 from src.ui.live.state import init_live_form_defaults, live_state_values, persist_current_live_state, save_live_form_state
 
 
@@ -31,8 +31,9 @@ def render_sidebar() -> LiveMonitorFormValues:
         opt_underlying, opt_expiry = _option_contract_controls(asset_type)
         common = _collect_common_values(mode, asset_type, opt_underlying, opt_expiry)
         execution = _live_execution_controls(mode)
-        _persist_values(execution, mode)
-        return LiveMonitorFormValues(mode=mode, common=common, execution=execution)
+        chart = _live_chart_controls(mode)
+        _persist_values(execution, chart, mode)
+        return LiveMonitorFormValues(mode=mode, common=common, execution=execution, chart=chart)
 
 
 def _render_panel_title() -> None:
@@ -588,7 +589,66 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
     )
 
 
-def _persist_values(execution: LiveExecutionFormValues, mode: TradingMode) -> None:
+def _live_chart_controls(mode: TradingMode) -> LiveChartFormValues:
+    disabled = mode == TradingMode.BACKTEST
+    previous_day_options = [0, 1, 2, 3, 4, 5]
+    refresh_options = [15, 30, 60]
+    if st.session_state.get("live_chart_previous_days") not in previous_day_options:
+        st.session_state["live_chart_previous_days"] = 0
+    if st.session_state.get("live_chart_refresh_seconds") not in refresh_options:
+        st.session_state["live_chart_refresh_seconds"] = 30
+    reconcile_seconds_value = int(st.session_state.get("live_chart_reconcile_seconds", 60) or 60)
+    if reconcile_seconds_value < 15 or reconcile_seconds_value > 900:
+        st.session_state["live_chart_reconcile_seconds"] = 60
+
+    with st.expander("\uf201 Live Chart & Reconciliation", expanded=mode != TradingMode.BACKTEST):
+        previous_days = st.selectbox(
+            "Chart window",
+            previous_day_options,
+            format_func=lambda days: "Today" if days == 0 else f"Today + last {days} day{'s' if days > 1 else ''}",
+            key="live_chart_previous_days",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+        )
+        refresh_seconds = st.selectbox(
+            "Chart refresh clock",
+            refresh_options,
+            format_func=lambda seconds: f"Every {seconds}s",
+            key="live_chart_refresh_seconds",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+            help="The chart section refreshes on clock boundaries: 15/30/45/59 for 15s, 30/59 for 30s, and 59 for 60s.",
+        )
+        reconcile_seconds = st.number_input(
+            "Historical reconciliation sec",
+            min_value=15,
+            max_value=900,
+            step=15,
+            key="live_chart_reconcile_seconds",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+            help="Passed to the worker on the next Paper/Live start. WebSocket ticks still update candles immediately.",
+        )
+        if disabled:
+            st.caption("Backtest mode uses the selected historical date range.")
+        else:
+            st.caption("Changing reconciliation/window applies to the next worker start; refresh timing applies to this chart section.")
+    return LiveChartFormValues(
+        previous_days=int(previous_days),
+        refresh_seconds=int(refresh_seconds),
+        historical_reconcile_interval_seconds=int(reconcile_seconds),
+    )
+
+
+def _persist_values(execution: LiveExecutionFormValues, chart: LiveChartFormValues, mode: TradingMode) -> None:
     live_payload = live_state_values()
-    live_payload.update({"mode": mode.value, **execution.__dict__})
+    live_payload.update(
+        {
+            "mode": mode.value,
+            **execution.__dict__,
+            "chart_previous_days": chart.previous_days,
+            "chart_refresh_seconds": chart.refresh_seconds,
+            "chart_reconcile_seconds": chart.historical_reconcile_interval_seconds,
+        }
+    )
     save_live_form_state(live_payload)

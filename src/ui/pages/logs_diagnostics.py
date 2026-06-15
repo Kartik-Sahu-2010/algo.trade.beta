@@ -143,11 +143,11 @@ def render() -> None:
         "Log Size",
         f"{log_path.stat().st_size // 1024} KB" if log_path and log_path.exists() else "—",
     )
-    s4.metric("Log Level", os.environ.get("LOG_LEVEL", "INFO"))
+    s4.metric("Log Level", os.environ.get("LOG_LEVEL", "DEBUG"))
 
     with st.expander("Environment"):
         env_vars = {
-            "LOG_LEVEL":           os.environ.get("LOG_LEVEL", "INFO"),
+            "LOG_LEVEL":           os.environ.get("LOG_LEVEL", "DEBUG"),
             "LOG_FILE":            os.environ.get("LOG_FILE", "logs/algo_trade.log"),
             "ENABLE_LIVE_TRADING": os.environ.get("ENABLE_LIVE_TRADING", "false"),
             "DEFAULT_MODE":        os.environ.get("DEFAULT_MODE", "BACKTEST"),
