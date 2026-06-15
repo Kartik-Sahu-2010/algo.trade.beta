@@ -10,8 +10,8 @@ from src.ui.backtest.models import BacktestFormValues
 @dataclass(frozen=True)
 class LiveExecutionFormValues:
     entry_bandwidth_points: float
+    max_entry_slippage_risk_fraction: float
     entry_wait_timeout_seconds: float
-    tick_watchdog_interval_ms: int
     order_checks_per_second: float
     entry_order_timeout_seconds: float
     exit_timeout_seconds: float
@@ -28,7 +28,8 @@ class LiveExecutionFormValues:
 class LiveChartFormValues:
     previous_days: int
     refresh_seconds: int
-    historical_reconcile_interval_seconds: int
+    socket_reconcile_settle_seconds: int
+    execute_instant: bool
 
 
 @dataclass(frozen=True)

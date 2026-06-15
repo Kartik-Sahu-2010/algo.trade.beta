@@ -32,6 +32,7 @@ class LiveInstrument:
     tradingsymbol: str
     exchange: str
     option_type: str = ""
+    tick_size: float = 0.05
 
 
 @dataclass(frozen=True, slots=True)

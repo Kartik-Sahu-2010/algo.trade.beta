@@ -1,16 +1,21 @@
 """Concurrent paper/live execution helpers for the original EMA pullback flow."""
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from threading import Condition
 from time import monotonic, sleep
 from typing import Any, Callable, Mapping, Optional
 from uuid import uuid4
 
+import pytz
+
 from config.settings import LiveExecutionConfig, StrategyConfig
 from src.core.enums import ExitReason, Side, TradeStatus
 from src.core.logger import get_logger
 from src.core.models import Signal, Trade
-from src.core.time_utils import ist_now
+from src.core.time_utils import ist_now, to_ist
 from src.engine.live_audit import LiveCsvAuditLogger
 from src.engine.live_models import (
     LiveExecutionResult,
@@ -22,6 +27,20 @@ from src.engine.live_models import (
 from src.engine.live_order_client import LiveOrderClient
 
 logger = get_logger(__name__)
+
+
+def round_to_tick(price: float, tick_size: float, rounding: str = "nearest") -> float:
+    """Round a price to a valid exchange tick so Kite does not reject the order.
+
+    ``"down"`` is used for BUY limits so the order never exceeds the intended cap;
+    ``"nearest"`` is used for target/stop levels (a value already on the grid is a no-op).
+    """
+    if tick_size <= 0 or price <= 0:
+        return float(price)
+    tick = Decimal(str(tick_size))
+    steps = Decimal(str(price)) / tick
+    mode = ROUND_DOWN if rounding == "down" else ROUND_HALF_UP
+    return float((steps.to_integral_value(rounding=mode) * tick).quantize(tick))
 
 
 class LatestTickStore:
@@ -86,6 +105,8 @@ class LiveSignalExecutor:
         order_client: LiveOrderClient,
         audit_logger: LiveCsvAuditLogger,
         session_id: Optional[str] = None,
+        now: Optional[Callable[[], datetime]] = None,
+        tick_size: float = 0.05,
     ) -> None:
         self.strategy_config = strategy_config
         self.live_config = live_config
@@ -94,6 +115,8 @@ class LiveSignalExecutor:
         self.audit = audit_logger
         self.session_id = session_id or uuid4().hex[:12]
         self.active_trade: Optional[Trade] = None
+        self._now = now or ist_now
+        self.tick_size = tick_size if tick_size and tick_size > 0 else 0.05
 
     def execute_signal(
         self,
@@ -103,7 +126,7 @@ class LiveSignalExecutor:
     ) -> LiveExecutionResult:
         token = instrument_token if instrument_token is not None else self.strategy_config.instrument_token
         order_quantity = quantity if quantity is not None else self.strategy_config.quantity
-        entry_cap = signal.entry_price + self.live_config.entry_bandwidth_points
+        entry_cap = self._entry_cap(signal)
         logger.info(
             "Live signal execution started session_id={} symbol={} token={} entry={} entry_cap={} stop={} target={} qty={}",
             self.session_id,
@@ -167,7 +190,12 @@ class LiveSignalExecutor:
             return LiveExecutionResult(status="SKIPPED", reason=reason, checks=wait_result.checks, tick=wait_result.tick)
 
         live_buy_price = wait_result.tick.executable_buy_price
-        limit_price = min(entry_cap, live_buy_price + self.live_config.tick_buffer_points)
+        # Round the BUY limit DOWN to a valid tick so Kite accepts it and we never pay above the cap.
+        limit_price = round_to_tick(
+            min(entry_cap, live_buy_price + self.live_config.tick_buffer_points),
+            self.tick_size,
+            "down",
+        )
         logger.info(
             "Live entry price matched session_id={} symbol={} live_buy_price={} limit_price={} checks={} tick_time={}",
             self.session_id,
@@ -190,6 +218,19 @@ class LiveSignalExecutor:
         )
 
         entry_order = self._wait_for_terminal_order(entry_order, self.live_config.entry_order_timeout_seconds)
+        if entry_order and self._has_entry_fill(entry_order) and not entry_order.is_success:
+            entry_order = self._finalize_partial_entry_order(entry_order, entry_context)
+            return self._activate_filled_entry(
+                signal,
+                token,
+                entry_order,
+                wait_result.tick,
+                entry_cap,
+                wait_result.checks,
+                order_quantity,
+                partial=True,
+            )
+
         if not entry_order or not entry_order.is_success:
             reason = self._entry_order_failure_reason(entry_order)
             logger.warning(
@@ -215,10 +256,32 @@ class LiveSignalExecutor:
             self.audit.log_trade(self._signal_row(signal, token, "ENTRY_SKIPPED", reason, entry_cap, wait_result.tick, entry_order))
             return LiveExecutionResult(status="SKIPPED", reason=reason, checks=wait_result.checks, entry_order=entry_order, tick=wait_result.tick)
 
-        trade = self._open_trade(signal, order_quantity, entry_order, wait_result.tick, entry_cap)
+        return self._activate_filled_entry(
+            signal,
+            token,
+            entry_order,
+            wait_result.tick,
+            entry_cap,
+            wait_result.checks,
+            order_quantity,
+        )
+
+    def _activate_filled_entry(
+        self,
+        signal: Signal,
+        token: int,
+        entry_order: OrderSnapshot,
+        tick: MarketTick,
+        entry_cap: float,
+        checks: int,
+        requested_quantity: int,
+        partial: bool = False,
+    ) -> LiveExecutionResult:
+        filled_quantity = self._entry_filled_quantity(entry_order, requested_quantity)
+        trade = self._open_trade(signal, filled_quantity, entry_order, tick, entry_cap)
         self.active_trade = trade
         logger.info(
-            "Live trade opened session_id={} trade_id={} symbol={} entry={} stop={} target={} qty={} entry_order_id={}",
+            "Live trade opened session_id={} trade_id={} symbol={} entry={} stop={} target={} qty={} entry_order_id={} entry_status={}",
             self.session_id,
             trade.trade_id,
             trade.symbol,
@@ -227,6 +290,7 @@ class LiveSignalExecutor:
             trade.target,
             trade.quantity,
             entry_order.order_id,
+            entry_order.status,
         )
         target_order = self._place_target_order(trade, token)
         trade.metadata["target_order_id"] = target_order.order_id if target_order else ""
@@ -235,25 +299,32 @@ class LiveSignalExecutor:
         protection_ready = (target_order is not None or not self.live_config.place_target_order) and (
             stop_order is not None or not self.live_config.place_protective_stop
         )
-        entry_reason = (
-            "Entry filled; target/stop submitted"
-            if protection_ready
-            else "Entry filled; one or more exit orders failed, tick monitor remains active for emergency exit"
-        )
+        if partial:
+            entry_reason = (
+                "Entry partially filled; pending quantity cancelled; target/stop submitted for filled quantity"
+                if protection_ready
+                else "Entry partially filled; pending quantity cancelled; one or more exit orders failed, tick monitor remains active for emergency exit"
+            )
+        else:
+            entry_reason = (
+                "Entry filled; target/stop submitted"
+                if protection_ready
+                else "Entry filled; one or more exit orders failed, tick monitor remains active for emergency exit"
+            )
 
         self.audit.log_trade(
-            self._trade_row(trade, token, "ENTRY_FILLED", entry_reason, wait_result.tick, entry_order, target_order, stop_order)
+            self._trade_row(trade, token, "ENTRY_FILLED", entry_reason, tick, entry_order, target_order, stop_order)
         )
         return LiveExecutionResult(
             status="OPEN",
             reason=entry_reason,
             trade_id=trade.trade_id,
             trade=trade,
-            checks=wait_result.checks,
+            checks=checks,
             entry_order=entry_order,
             target_order=target_order,
             stop_order=stop_order,
-            tick=wait_result.tick,
+            tick=tick,
         )
 
     def monitor_trade_until_exit(
@@ -264,11 +335,17 @@ class LiveSignalExecutor:
     ) -> LiveExecutionResult:
         token = instrument_token if instrument_token is not None else self.strategy_config.instrument_token
         deadline = None if timeout_seconds is None else monotonic() + timeout_seconds
+        force_exit_dt = self._force_exit_datetime(trade)
         total_checks = 0
 
         while trade.is_open:
-            wait_timeout = self._next_monitor_timeout(deadline)
+            if force_exit_dt is not None and self._now() >= force_exit_dt:
+                return self._force_exit_trade(trade, token, total_checks)
+
+            wait_timeout = self._next_monitor_timeout(deadline, force_exit_dt)
             if wait_timeout <= 0:
+                if force_exit_dt is not None and self._now() >= force_exit_dt:
+                    return self._force_exit_trade(trade, token, total_checks)
                 return LiveExecutionResult(status="TIMEOUT", reason="No target/stop tick before timeout", trade_id=trade.trade_id, trade=trade, checks=total_checks)
 
             result = self.tick_store.wait_for_match(
@@ -280,6 +357,8 @@ class LiveSignalExecutor:
             )
             total_checks += result.checks
             if not result.matched or result.tick is None:
+                if force_exit_dt is not None and self._now() >= force_exit_dt:
+                    return self._force_exit_trade(trade, token, total_checks)
                 logger.warning(
                     "Live exit monitor timeout session_id={} trade_id={} symbol={} checks={} last_tick_price={} last_tick_time={}",
                     self.session_id,
@@ -326,7 +405,7 @@ class LiveSignalExecutor:
                 continue
 
             exit_price = exit_order.average_price if exit_order and exit_order.average_price > 0 else reference_price
-            trade.close_trade(exit_price, ist_now(), exit_reason, TradeStatus.CLOSED)
+            trade.close_trade(exit_price, self._now(), exit_reason, TradeStatus.CLOSED)
             self._cancel_opposite_exit_order(trade, exit_reason, token)
 
             if self.active_trade and self.active_trade.trade_id == trade.trade_id:
@@ -355,6 +434,186 @@ class LiveSignalExecutor:
             )
 
         return LiveExecutionResult(status="CLOSED", reason="Trade already closed", trade_id=trade.trade_id, trade=trade, checks=total_checks)
+
+    def _force_exit_datetime(self, trade: Trade) -> Optional[datetime]:
+        """Configured intraday square-off cutoff for the trade's session date."""
+        entry_time = trade.entry_time
+        if entry_time is None:
+            return None
+        trade_date = to_ist(entry_time).date()
+        tz = pytz.timezone(self.strategy_config.timezone)
+        return tz.localize(
+            datetime(
+                trade_date.year,
+                trade_date.month,
+                trade_date.day,
+                self.strategy_config.force_exit_hour,
+                self.strategy_config.force_exit_minute,
+            )
+        )
+
+    def _force_exit_trade(self, trade: Trade, token: int, total_checks: int) -> LiveExecutionResult:
+        """Square off an open trade at the force-exit cutoff (backtest parity).
+
+        Cancels resting target/stop first to avoid a double sell, then exits at
+        market. If a protective order already filled at the cutoff, that fill is
+        used instead of placing a duplicate order.
+        """
+        tick = self.tick_store.get(token)
+        reference_price = tick.executable_sell_price if tick and tick.executable_sell_price > 0 else trade.stop_loss
+        logger.warning(
+            "Live force-exit triggered session_id={} trade_id={} symbol={} cutoff={:02d}:{:02d} ltp={} ref_price={}",
+            self.session_id,
+            trade.trade_id,
+            trade.symbol,
+            self.strategy_config.force_exit_hour,
+            self.strategy_config.force_exit_minute,
+            tick.last_price if tick else "",
+            reference_price,
+        )
+
+        already_filled = self._cancel_protective_orders(trade, token)
+        if already_filled is not None and already_filled.is_success:
+            exit_reason = (
+                ExitReason.TARGET
+                if str(already_filled.order_id) == str(trade.metadata.get("target_order_id", ""))
+                else ExitReason.STOP_LOSS
+            )
+            exit_price = already_filled.average_price if already_filled.average_price > 0 else reference_price
+            trade.close_trade(exit_price, self._now(), exit_reason, TradeStatus.CLOSED)
+            if self.active_trade and self.active_trade.trade_id == trade.trade_id:
+                self.active_trade = None
+            self.audit.log_trade(
+                self._trade_row(trade, token, "FORCE_EXIT_SKIPPED", "Protective order already filled at cutoff", tick, exit_order=already_filled)
+            )
+            return LiveExecutionResult(status="CLOSED", reason=exit_reason.value, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=already_filled, tick=tick)
+
+        request = OrderRequest(
+            symbol=trade.symbol,
+            exchange=self.strategy_config.exchange,
+            side=Side.SELL,
+            order_type="MARKET",
+            quantity=trade.quantity,
+            product=self.live_config.order_product,
+            variety=self.live_config.order_variety,
+            validity=self.live_config.order_validity,
+            tag=self._tag("FEX"),
+        )
+        context = self._trade_order_context(trade, token, tick)
+        exit_order = self._place_order_with_audit("FORCE_EXIT", request, "Force-exit market square-off placed", context)
+        resolved = self._wait_for_terminal_order(exit_order, self.live_config.exit_timeout_seconds) if exit_order else None
+        resolved = resolved or exit_order
+        if resolved is None or not resolved.is_success:
+            reason = "Force-exit market order did not complete; manual square-off required before market close"
+            self.audit.log_trade(self._trade_row(trade, token, "FORCE_EXIT_PENDING", reason, tick, exit_order=resolved))
+            self.audit.log_failure(
+                {
+                    "event_time": self._now(),
+                    "session_id": self.session_id,
+                    "mode": self.strategy_config.mode.value,
+                    "component": "FORCE_EXIT",
+                    "severity": "CRITICAL",
+                    "reason": reason,
+                    "exception_type": "",
+                    "message": resolved.status_message if resolved else "no order returned from broker",
+                    "recovery_action": "Square off the position manually in Kite now; broker intraday auto-square-off may otherwise close it at a worse price",
+                }
+            )
+            return LiveExecutionResult(status="EXIT_PENDING", reason=reason, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=resolved, tick=tick)
+
+        exit_price = resolved.average_price if resolved.average_price > 0 else reference_price
+        trade.close_trade(exit_price, self._now(), ExitReason.FORCE_EXIT, TradeStatus.CLOSED)
+        if self.active_trade and self.active_trade.trade_id == trade.trade_id:
+            self.active_trade = None
+        self.audit.log_trade(self._trade_row(trade, token, "FORCE_EXIT", "Force-exit square-off at cutoff time", tick, exit_order=resolved))
+        logger.info(
+            "Live trade force-exited session_id={} trade_id={} symbol={} exit_price={} pnl={} exit_order_id={}",
+            self.session_id,
+            trade.trade_id,
+            trade.symbol,
+            exit_price,
+            trade.pnl,
+            resolved.order_id,
+        )
+        return LiveExecutionResult(status="CLOSED", reason=ExitReason.FORCE_EXIT.value, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=resolved, tick=tick)
+
+    def _cancel_protective_orders(self, trade: Trade, token: int) -> Optional[OrderSnapshot]:
+        """Cancel resting target/stop before a market square-off.
+
+        Returns a protective order that is already COMPLETE so the caller does not
+        place a duplicate sell.
+        """
+        already_filled: Optional[OrderSnapshot] = None
+        for role, key in (("TARGET", "target_order_id"), ("STOP", "stop_order_id")):
+            order_id = str(trade.metadata.get(key, ""))
+            if not order_id:
+                continue
+            current = self._get_order_snapshot(order_id, f"{role} order status lookup failed before force-exit")
+            if current is not None and current.is_success:
+                already_filled = already_filled or current
+                continue
+            if current is not None and current.is_failed:
+                continue
+            self._cancel_order_verified(trade, order_id, role, token)
+        return already_filled
+
+    def _cancel_order_verified(self, trade: Trade, order_id: str, role: str, instrument_token: int) -> Optional[OrderSnapshot]:
+        """Cancel an order and re-check its status, surfacing a fill that raced the cancel."""
+        context = self._trade_order_context(trade, instrument_token)
+        try:
+            self.order_client.cancel_order(order_id, self.live_config.order_variety)
+        except Exception as exc:
+            logger.error("Failed to cancel {} order {}: {}", role, order_id, exc)
+            self.audit.log_failure(
+                {
+                    "event_time": self._now(),
+                    "session_id": self.session_id,
+                    "mode": self.strategy_config.mode.value,
+                    "component": "ORDER_MANAGER",
+                    "severity": "ERROR",
+                    "reason": f"Failed to cancel {role} order",
+                    "exception_type": exc.__class__.__name__,
+                    "message": str(exc),
+                    "recovery_action": "Manual order-book check required",
+                }
+            )
+            return None
+        verified = self._get_order_snapshot(order_id, f"{role} order re-check after cancel failed")
+        if verified is not None and verified.is_success:
+            logger.error("{} order {} filled during cancel — possible double sell", role, order_id)
+            self.audit.log_failure(
+                {
+                    "event_time": self._now(),
+                    "session_id": self.session_id,
+                    "mode": self.strategy_config.mode.value,
+                    "component": "ORDER_MANAGER",
+                    "severity": "CRITICAL",
+                    "reason": f"{role} order filled while being cancelled — possible double sell / net short",
+                    "exception_type": "",
+                    "message": f"order_id={order_id} status={verified.status} avg_price={verified.average_price}",
+                    "recovery_action": "Check Kite positions now and flatten any unintended short position",
+                }
+            )
+            return verified
+        snapshot = verified or OrderSnapshot(order_id=order_id, status="CANCELLED")
+        self.audit.log_order(self._order_row(role, snapshot, f"{role} order cancelled", context=context))
+        return verified
+
+    def _entry_cap(self, signal: Signal) -> float:
+        """Maximum acceptable buy price for a live entry.
+
+        Backtest fills at the signal candle close, which is unattainable live.
+        Instead of a fixed point band (which is meaningless across instruments of
+        different price scales) the slippage allowance scales with the trade's own
+        risk, so the realised R:R stays bounded regardless of instrument. The fixed
+        ``entry_bandwidth_points`` is kept as a floor for tiny-risk setups.
+        """
+        risk = max(0.0, signal.entry_price - signal.stop_loss)
+        slippage_allowance = max(
+            self.live_config.entry_bandwidth_points,
+            self.live_config.max_entry_slippage_risk_fraction * risk,
+        )
+        return signal.entry_price + slippage_allowance
 
     def _entry_request(self, signal: Signal, quantity: int, limit_price: float) -> OrderRequest:
         return OrderRequest(
@@ -425,7 +684,12 @@ class LiveSignalExecutor:
                 if resolved and resolved.is_failed:
                     self.audit.log_order(self._order_row(reason.value, resolved, "Broker-side exit order failed", resolved.status_message, context=context))
                 elif resolved and not resolved.is_terminal:
-                    self._cancel_stale_exit_order(trade, resolved, reason, instrument_token)
+                    post_cancel = self._cancel_stale_exit_order(trade, resolved, reason, instrument_token)
+                    if post_cancel is not None and post_cancel.is_success:
+                        self.audit.log_order(
+                            self._order_row(reason.value, post_cancel, "Resting exit order filled during cancel race; using broker fill instead of new market order", context=context)
+                        )
+                        return post_cancel
 
         request = OrderRequest(
             symbol=trade.symbol,
@@ -462,25 +726,8 @@ class LiveSignalExecutor:
         self.audit.log_order(self._order_row(reason.value, resolved, "Emergency market exit placed", context=context))
         return resolved
 
-    def _cancel_stale_exit_order(self, trade: Trade, order: OrderSnapshot, reason: ExitReason, instrument_token: int) -> None:
-        try:
-            cancelled = self.order_client.cancel_order(order.order_id, self.live_config.order_variety)
-            self.audit.log_order(self._order_row(reason.value, cancelled, "Stale exit order cancelled before emergency retry", context=self._trade_order_context(trade, instrument_token)))
-        except Exception as exc:
-            logger.error("Failed to cancel stale exit order {}: {}", order.order_id, exc)
-            self.audit.log_failure(
-                {
-                    "event_time": ist_now(),
-                    "session_id": self.session_id,
-                    "mode": self.strategy_config.mode.value,
-                    "component": "ORDER_MANAGER",
-                    "severity": "ERROR",
-                    "reason": "Failed to cancel stale exit order before emergency retry",
-                    "exception_type": exc.__class__.__name__,
-                    "message": str(exc),
-                    "recovery_action": "Continue emergency exit retry and check order book manually",
-                }
-            )
+    def _cancel_stale_exit_order(self, trade: Trade, order: OrderSnapshot, reason: ExitReason, instrument_token: int) -> Optional[OrderSnapshot]:
+        return self._cancel_order_verified(trade, order.order_id, reason.value, instrument_token)
 
     def _cancel_opposite_exit_order(self, trade: Trade, exit_reason: ExitReason, instrument_token: int) -> None:
         if exit_reason == ExitReason.TARGET:
@@ -495,24 +742,7 @@ class LiveSignalExecutor:
         if not opposite_order_id:
             return
 
-        try:
-            cancelled = self.order_client.cancel_order(opposite_order_id, self.live_config.order_variety)
-            self.audit.log_order(self._order_row(role, cancelled, "Opposite exit order cancelled after trade close", context=self._trade_order_context(trade, instrument_token)))
-        except Exception as exc:
-            logger.error("Failed to cancel opposite {} order {}: {}", role, opposite_order_id, exc)
-            self.audit.log_failure(
-                {
-                    "event_time": ist_now(),
-                    "session_id": self.session_id,
-                    "mode": self.strategy_config.mode.value,
-                    "component": "ORDER_MANAGER",
-                    "severity": "ERROR",
-                    "reason": f"Failed to cancel opposite {role} order",
-                    "exception_type": exc.__class__.__name__,
-                    "message": str(exc),
-                    "recovery_action": "Manual order-book check required",
-                }
-            )
+        self._cancel_order_verified(trade, opposite_order_id, role, instrument_token)
 
     def _wait_for_terminal_order(self, order: OrderSnapshot, timeout_seconds: float) -> Optional[OrderSnapshot]:
         deadline = monotonic() + timeout_seconds
@@ -530,6 +760,55 @@ class LiveSignalExecutor:
             if refreshed is not None:
                 latest = refreshed
 
+    def _finalize_partial_entry_order(self, entry_order: OrderSnapshot, entry_context: Mapping[str, Any]) -> OrderSnapshot:
+        latest = entry_order
+        if not entry_order.is_terminal:
+            try:
+                cancelled = self.order_client.cancel_order(entry_order.order_id, self.live_config.order_variety)
+                self.audit.log_order(self._order_row("ENTRY", cancelled, "Entry partial-fill pending quantity cancellation", context=entry_context))
+                refreshed = self._get_order_snapshot(
+                    entry_order.order_id,
+                    "Entry partial-fill status lookup failed after cancellation",
+                )
+                latest = self._best_partial_entry_snapshot(entry_order, refreshed or cancelled)
+            except Exception as exc:
+                logger.exception("Entry partial-fill cancellation failed for {}: {}", entry_order.order_id, exc)
+                self._log_failure(
+                    component="ORDER_MANAGER",
+                    reason="Entry partial-fill cancellation failed",
+                    exc=exc,
+                    recovery_action="Check broker order book for pending entry quantity and manage the filled position manually if needed",
+                    severity="CRITICAL",
+                )
+        return latest
+
+    @staticmethod
+    def _best_partial_entry_snapshot(original: OrderSnapshot, candidate: OrderSnapshot) -> OrderSnapshot:
+        if candidate.filled_quantity >= original.filled_quantity:
+            return candidate
+        return replace(
+            candidate,
+            symbol=candidate.symbol or original.symbol,
+            exchange=candidate.exchange or original.exchange,
+            order_type=candidate.order_type or original.order_type,
+            side=candidate.side or original.side,
+            quantity=candidate.quantity or original.quantity,
+            filled_quantity=original.filled_quantity,
+            pending_quantity=0 if candidate.is_terminal else max(0, (candidate.quantity or original.quantity) - original.filled_quantity),
+            average_price=candidate.average_price or original.average_price,
+            price=candidate.price or original.price,
+            trigger_price=candidate.trigger_price or original.trigger_price,
+            status_message=candidate.status_message or original.status_message,
+        )
+
+    @staticmethod
+    def _has_entry_fill(entry_order: OrderSnapshot) -> bool:
+        return entry_order.filled_quantity > 0
+
+    @staticmethod
+    def _entry_filled_quantity(entry_order: OrderSnapshot, requested_quantity: int) -> int:
+        return entry_order.filled_quantity if entry_order.filled_quantity > 0 else requested_quantity
+
     def _open_trade(
         self,
         signal: Signal,
@@ -539,14 +818,16 @@ class LiveSignalExecutor:
         entry_cap: float,
     ) -> Trade:
         entry_price = entry_order.average_price if entry_order.average_price > 0 else float(entry_order.price)
+        # Round exit levels to a valid tick once, so the resting orders, the tick monitor,
+        # and PnL accounting all use the same broker-acceptable prices.
         trade = Trade(
             symbol=signal.symbol,
-            entry_time=ist_now(),
+            entry_time=self._now(),
             side=Side.BUY,
             entry_price=entry_price,
             quantity=quantity,
-            stop_loss=signal.stop_loss,
-            target=signal.target,
+            stop_loss=round_to_tick(signal.stop_loss, self.tick_size, "nearest"),
+            target=round_to_tick(signal.target, self.tick_size, "nearest"),
             status=TradeStatus.OPEN,
             metadata=dict(signal.metadata),
         )
@@ -588,10 +869,15 @@ class LiveSignalExecutor:
             return f"{exit_reason.value} exit order {exit_order.status.lower()}{detail}; retrying exit"
         return f"{exit_reason.value} exit order not complete yet; retrying exit"
 
-    def _next_monitor_timeout(self, deadline: Optional[float]) -> float:
-        if deadline is None:
+    def _next_monitor_timeout(self, deadline: Optional[float], force_exit_dt: Optional[datetime] = None) -> float:
+        candidates: list[float] = []
+        if deadline is not None:
+            candidates.append(max(0.0, deadline - monotonic()))
+        if force_exit_dt is not None:
+            candidates.append(max(0.0, (force_exit_dt - self._now()).total_seconds()))
+        if not candidates:
             return 24 * 60 * 60
-        return max(0.0, deadline - monotonic())
+        return min(candidates)
 
     def _tag(self, role: str) -> str:
         return f"ATB{self.session_id[:8]}{role}"[:20]
@@ -874,7 +1160,7 @@ class LiveSignalExecutor:
             row["target_order_id"] = order.order_id
         elif role in {"STOP", "STOP_LOSS"} and order.order_id and not row.get("stop_order_id"):
             row["stop_order_id"] = order.order_id
-        if role in {"TARGET", "STOP_LOSS"} and order.order_type == "MARKET" and order.order_id:
+        if role in {"TARGET", "STOP_LOSS", "FORCE_EXIT"} and order.order_type == "MARKET" and order.order_id:
             row["exit_order_id"] = order.order_id
         row.update({
             "event_time": ist_now(),

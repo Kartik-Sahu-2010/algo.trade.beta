@@ -5,7 +5,7 @@ from datetime import date, datetime
 import pandas as pd
 import pytz
 
-from scripts.run_live_session import _tick_timestamp, resolve_instruments
+from scripts.run_live_session import _open_positions_for_subscriptions, _tick_timestamp, resolve_instruments
 from src.engine.live_candles import HistoricalCandleReconciler, LiveInstrument, WebSocketCandleBuilder, build_candle_rows, candle_start_for_time, reconcile_interval_seconds
 from src.engine.live_models import MarketTick
 
@@ -98,6 +98,25 @@ def test_resolve_instruments_uses_exact_stock_symbol():
     assert len(subscriptions) == 1
     assert subscriptions[0].instrument_token == 333
     assert subscriptions[0].tradingsymbol == "RELIANCE"
+
+
+def test_open_positions_for_subscriptions_filters_nonzero_subscribed_symbols():
+    subscriptions = [
+        LiveInstrument(111, "NIFTY26JUN25000CE", "NFO", "CE"),
+        LiveInstrument(222, "NIFTY26JUN25000PE", "NFO", "PE"),
+    ]
+    positions = {
+        "net": [
+            {"exchange": "NFO", "tradingsymbol": "NIFTY26JUN25000CE", "quantity": 75},
+            {"exchange": "NFO", "tradingsymbol": "NIFTY26JUN25000PE", "quantity": 0},
+            {"exchange": "NFO", "tradingsymbol": "BANKNIFTY26JUN50000CE", "quantity": 75},
+        ]
+    }
+
+    open_positions = _open_positions_for_subscriptions(positions, subscriptions)
+
+    assert len(open_positions) == 1
+    assert open_positions[0]["tradingsymbol"] == "NIFTY26JUN25000CE"
 
 
 def test_build_candle_rows_keeps_only_closed_candles():

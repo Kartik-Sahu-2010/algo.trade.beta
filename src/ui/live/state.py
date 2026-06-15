@@ -84,8 +84,8 @@ def init_live_form_defaults() -> None:
     set_default("live_data_source", saved.get("data_source"), "Kite Connect")
     set_default("live_csv_path", saved.get("csv_path"), "")
     set_default("live_entry_bandwidth_points", saved.get("entry_bandwidth_points"), cfg.entry_bandwidth_points, float)
+    set_default("live_max_entry_slippage_risk_fraction", saved.get("max_entry_slippage_risk_fraction"), cfg.max_entry_slippage_risk_fraction, float)
     set_default("live_entry_wait_timeout_seconds", saved.get("entry_wait_timeout_seconds"), cfg.entry_wait_timeout_seconds, float)
-    set_default("live_tick_watchdog_interval_ms", saved.get("tick_watchdog_interval_ms"), cfg.price_check_interval_ms, int)
     set_default("live_order_checks_per_second", saved.get("order_checks_per_second"), cfg.order_checks_per_second, float)
     set_default("live_entry_order_timeout_seconds", saved.get("entry_order_timeout_seconds"), cfg.entry_order_timeout_seconds, float)
     set_default("live_exit_timeout_seconds", saved.get("exit_timeout_seconds"), cfg.exit_timeout_seconds, float)
@@ -98,7 +98,8 @@ def init_live_form_defaults() -> None:
     set_default("live_use_stop_market", saved.get("use_stop_market"), cfg.use_stop_market, bool)
     set_default("live_chart_previous_days", saved.get("chart_previous_days"), 0, int)
     set_default("live_chart_refresh_seconds", saved.get("chart_refresh_seconds"), 30, int)
-    set_default("live_chart_reconcile_seconds", saved.get("chart_reconcile_seconds"), 60, int)
+    set_default("live_socket_reconcile_settle_seconds", saved.get("socket_reconcile_settle_seconds"), 3, int)
+    set_default("live_execute_instant", saved.get("execute_instant"), False, bool)
 
     st.session_state["_live_db_loaded"] = True
 
@@ -154,8 +155,8 @@ def live_state_values() -> dict[str, object]:
         "data_source": str(st.session_state.get("live_data_source", "Kite Connect")),
         "csv_path": str(st.session_state.get("live_csv_path", "") or ""),
         "entry_bandwidth_points": float(st.session_state.get("live_entry_bandwidth_points", 1.5) or 1.5),
+        "max_entry_slippage_risk_fraction": float(st.session_state.get("live_max_entry_slippage_risk_fraction", 0.25) or 0.25),
         "entry_wait_timeout_seconds": float(st.session_state.get("live_entry_wait_timeout_seconds", 10.0) or 10.0),
-        "tick_watchdog_interval_ms": int(st.session_state.get("live_tick_watchdog_interval_ms", 100) or 100),
         "order_checks_per_second": float(st.session_state.get("live_order_checks_per_second", 2.0) or 2.0),
         "entry_order_timeout_seconds": float(st.session_state.get("live_entry_order_timeout_seconds", 5.0) or 5.0),
         "exit_timeout_seconds": float(st.session_state.get("live_exit_timeout_seconds", 3.0) or 3.0),
@@ -168,5 +169,6 @@ def live_state_values() -> dict[str, object]:
         "use_stop_market": bool(st.session_state.get("live_use_stop_market", True)),
         "chart_previous_days": int(st.session_state.get("live_chart_previous_days", 0) or 0),
         "chart_refresh_seconds": int(st.session_state.get("live_chart_refresh_seconds", 30) or 30),
-        "chart_reconcile_seconds": int(st.session_state.get("live_chart_reconcile_seconds", 60) or 60),
+        "socket_reconcile_settle_seconds": int(st.session_state.get("live_socket_reconcile_settle_seconds", 3) or 3),
+        "execute_instant": bool(st.session_state.get("live_execute_instant", False)),
     }

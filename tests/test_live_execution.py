@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from threading import Thread
@@ -15,7 +16,7 @@ from src.core.models import Signal
 from src.core.enums import SignalType
 from src.engine.fake_order_client import FakeLiveOrderClient
 from src.engine.live_audit import LiveCsvAuditLogger
-from src.engine.live_execution import LatestTickStore, LiveSignalExecutor
+from src.engine.live_execution import LatestTickStore, LiveSignalExecutor, round_to_tick
 from src.engine.live_models import MarketTick, OrderRequest
 from src.engine.live_order_client import KiteOrderClient
 
@@ -80,10 +81,15 @@ def _signal() -> Signal:
     )
 
 
-def _executor(tmp_path: Path) -> tuple[LiveSignalExecutor, LatestTickStore, FakeLiveOrderClient, LiveCsvAuditLogger]:
+def _executor(
+    tmp_path: Path,
+    now: datetime | None = None,
+    order_client: FakeLiveOrderClient | None = None,
+) -> tuple[LiveSignalExecutor, LatestTickStore, FakeLiveOrderClient, LiveCsvAuditLogger]:
     tick_store = LatestTickStore()
-    order_client = FakeLiveOrderClient()
+    order_client = order_client or FakeLiveOrderClient()
     audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+    pinned_now = now or _ts("10:00")
     executor = LiveSignalExecutor(
         _strategy_cfg(),
         _live_cfg(tmp_path),
@@ -91,6 +97,7 @@ def _executor(tmp_path: Path) -> tuple[LiveSignalExecutor, LatestTickStore, Fake
         order_client,
         audit,
         session_id="TESTSESSION",
+        now=lambda: pinned_now,
     )
     return executor, tick_store, order_client, audit
 
@@ -117,6 +124,40 @@ class FailingStopOrderClient(FakeLiveOrderClient):
         return super().place_order(request)
 
 
+class PartiallyFilledEntryOrderClient(FakeLiveOrderClient):
+    def place_order(self, request: OrderRequest):
+        snapshot = super().place_order(request)
+        if request.side == Side.BUY:
+            partial = replace(
+                snapshot,
+                status="OPEN",
+                filled_quantity=25,
+                pending_quantity=request.quantity - 25,
+                average_price=float(request.price or 0.0),
+            )
+            self.orders[snapshot.order_id] = partial
+            return partial
+        return snapshot
+
+    def cancel_order(self, order_id: str, variety: str = "regular"):
+        self.cancelled_order_ids.append(order_id)
+        snapshot = self.orders[order_id]
+        cancelled = replace(snapshot, status="CANCELLED", pending_quantity=0)
+        self.orders[order_id] = cancelled
+        return cancelled
+
+
+class StopFillsDuringCancelClient(FakeLiveOrderClient):
+    """Resting SL-M actually fills at the broker at the instant we try to cancel it."""
+
+    def cancel_order(self, order_id: str, variety: str = "regular"):
+        snapshot = self.orders.get(order_id)
+        if snapshot is not None and snapshot.order_type == "SL-M":
+            self.cancelled_order_ids.append(order_id)
+            return self.complete_order(order_id, average_price=snapshot.trigger_price or snapshot.price)
+        return super().cancel_order(order_id, variety)
+
+
 def _trade_rows(tmp_path: Path) -> list[dict[str, str]]:
     path = tmp_path / "2026-06-15" / "trade_audit_2026-06-15.csv"
     with path.open() as handle:
@@ -133,6 +174,21 @@ def _failure_rows(tmp_path: Path) -> list[dict[str, str]]:
     path = tmp_path / "2026-06-15" / "failure_audit_2026-06-15.csv"
     with path.open() as handle:
         return list(csv.DictReader(handle))
+
+
+def test_round_to_tick_down_and_nearest():
+    # round DOWN (BUY limit: never exceed the cap)
+    assert round_to_tick(154.03, 0.05, "down") == pytest.approx(154.00)
+    assert round_to_tick(154.00, 0.05, "down") == pytest.approx(154.00)
+    # round NEAREST (target/stop), ties go up
+    assert round_to_tick(185.13, 0.05, "nearest") == pytest.approx(185.15)
+    assert round_to_tick(145.07, 0.05, "nearest") == pytest.approx(145.05)
+    assert round_to_tick(154.125, 0.05, "nearest") == pytest.approx(154.15)
+    # other tick sizes
+    assert round_to_tick(101.3, 0.5, "nearest") == pytest.approx(101.5)
+    assert round_to_tick(101.3, 0.5, "down") == pytest.approx(101.0)
+    # tick <= 0 leaves the price untouched
+    assert round_to_tick(100.0, 0.0, "down") == pytest.approx(100.0)
 
 
 class TestLatestTickStore:
@@ -159,8 +215,9 @@ class TestLatestTickStore:
 
 class TestLiveSignalExecutor:
     def test_skips_entry_when_price_stays_above_bandwidth_and_writes_csv(self, tmp_path):
+        # risk = 155 - 145 = 10; cap = 155 + max(1.5, 0.25 * 10) = 157.5
         executor, tick_store, order_client, _audit = _executor(tmp_path)
-        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=157.0, best_ask=157.0, timestamp=_ts()))
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=158.0, best_ask=158.0, timestamp=_ts()))
 
         result = executor.execute_signal(_signal())
 
@@ -169,8 +226,8 @@ class TestLiveSignalExecutor:
         assert order_client.requests == []
         rows = _trade_rows(tmp_path)
         assert [row["event_type"] for row in rows] == ["SIGNAL", "ENTRY_WAIT", "ENTRY_SKIPPED"]
-        assert rows[-1]["entry_cap"] == "156.5"
-        assert rows[-1]["live_buy_price"] == "157.0"
+        assert rows[-1]["entry_cap"] == "157.5"
+        assert rows[-1]["live_buy_price"] == "158.0"
 
     def test_enters_when_favorable_price_is_below_strategy_entry(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path)
@@ -191,7 +248,7 @@ class TestLiveSignalExecutor:
         stop_row = next(row for row in order_rows if row["order_role"] == "STOP")
         assert entry_row["candle_time"] == "2026-06-15T10:00:00+05:30"
         assert entry_row["strategy_entry"] == "155.0"
-        assert entry_row["entry_cap"] == "156.5"
+        assert entry_row["entry_cap"] == "157.5"
         assert entry_row["live_buy_price"] == "154.0"
         assert entry_row["stop_loss"] == "145.0"
         assert entry_row["target_price"] == "185.0"
@@ -252,12 +309,36 @@ class TestLiveSignalExecutor:
         assert failure_rows[-1]["component"] == "ORDER_MANAGER"
         assert failure_rows[-1]["reason"] == "STOP order placement failed"
 
+    def test_partial_entry_fill_opens_trade_for_filled_quantity(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=PartiallyFilledEntryOrderClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+        result = executor.execute_signal(_signal())
+
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        assert result.entry_order is not None
+        assert result.entry_order.status == "CANCELLED"
+        assert result.entry_order.filled_quantity == 25
+        assert result.trade.quantity == 25
+        assert executor.active_trade is result.trade
+        assert order_client.requests[0].quantity == 75
+        assert order_client.requests[1].quantity == 25
+        assert order_client.requests[2].quantity == 25
+        assert str(result.entry_order.order_id) in order_client.cancelled_order_ids
+        rows = _trade_rows(tmp_path)
+        assert rows[-1]["event_type"] == "ENTRY_FILLED"
+        assert rows[-1]["quantity"] == "25"
+        assert rows[-1]["filled_quantity"] == "25"
+        assert "partially filled" in rows[-1]["reason"]
+
     def test_enters_when_price_returns_into_range_during_wait(self, tmp_path):
         executor, tick_store, _order_client, _audit = _executor(tmp_path)
         signal = _signal()
         result_holder = {}
 
-        tick_store.update(MarketTick(12345, signal.symbol, last_price=157.0, best_ask=157.0, timestamp=_ts()))
+        # cap = 157.5; first tick is above cap, then price returns into range
+        tick_store.update(MarketTick(12345, signal.symbol, last_price=158.0, best_ask=158.0, timestamp=_ts()))
         thread = Thread(target=lambda: result_holder.setdefault("result", executor.execute_signal(signal)))
         thread.start()
         tick_store.update(MarketTick(12345, signal.symbol, last_price=156.5, best_ask=156.5, timestamp=_ts()))
@@ -316,6 +397,7 @@ class TestLiveSignalExecutor:
             order_client,
             audit,
             session_id="TESTSESSION",
+            now=lambda: _ts("10:00"),
         )
         tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
         entry_result = executor.execute_signal(_signal())
@@ -347,6 +429,120 @@ class TestLiveSignalExecutor:
         assert entry_result.trade.exit_price == pytest.approx(145.0)
         assert executor.active_trade is None
         assert str(entry_result.trade.metadata["target_order_id"]) in order_client.cancelled_order_ids
+
+    def test_risk_relative_cap_admits_entry_a_fixed_band_would_skip(self, tmp_path):
+        # risk = 10 → cap = 155 + max(1.5, 0.25 * 10) = 157.5. 156.8 is above the old
+        # fixed 1.5-pt band (156.5) but inside the risk-relative band, so it now enters.
+        executor, tick_store, order_client, _audit = _executor(tmp_path)
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=156.8, best_ask=156.8, timestamp=_ts()))
+
+        result = executor.execute_signal(_signal())
+
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        assert result.trade.entry_price == pytest.approx(156.8)
+
+    def test_order_prices_are_rounded_to_valid_ticks(self, tmp_path):
+        tick_store = LatestTickStore()
+        order_client = FakeLiveOrderClient()
+        audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+        executor = LiveSignalExecutor(
+            _strategy_cfg(),
+            _live_cfg(tmp_path, tick_buffer_points=0.03),
+            tick_store,
+            order_client,
+            audit,
+            session_id="TESTSESSION",
+            now=lambda: _ts("10:00"),
+            tick_size=0.05,
+        )
+        signal = Signal(
+            timestamp=_ts(),
+            symbol="NIFTY26JUN25000CE",
+            side=Side.BUY,
+            signal_type=SignalType.ENTRY,
+            reason="tick rounding",
+            entry_price=155.0,
+            stop_loss=145.07,   # off-grid
+            target=185.13,      # off-grid
+            metadata={"setup_low": 145.07, "pullback_high": 154.0},
+        )
+        tick_store.update(MarketTick(12345, signal.symbol, last_price=154.00, best_ask=154.00, timestamp=_ts()))
+
+        result = executor.execute_signal(signal)
+
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        # Exit levels rounded to nearest tick (used by resting orders, monitor, and PnL).
+        assert result.trade.stop_loss == pytest.approx(145.05)
+        assert result.trade.target == pytest.approx(185.15)
+
+        entry_req = order_client.requests[0]
+        target_req = next(r for r in order_client.requests if r.order_type == "LIMIT" and r.side == Side.SELL)
+        stop_req = next(r for r in order_client.requests if r.order_type == "SL-M")
+        # Entry BUY limit rounded DOWN (154.03 -> 154.00); never above the raw price.
+        assert entry_req.order_type == "LIMIT" and entry_req.side == Side.BUY
+        assert entry_req.price == pytest.approx(154.00)
+        assert target_req.price == pytest.approx(185.15)
+        assert stop_req.trigger_price == pytest.approx(145.05)
+        for value in (entry_req.price, target_req.price, stop_req.trigger_price):
+            assert abs((value / 0.05) - round(value / 0.05)) < 1e-9
+
+    def test_force_exit_squares_off_open_trade_at_cutoff(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, now=_ts("15:15"))
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=154.0, timestamp=_ts("15:15")))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+        assert entry_result.trade.is_open is True
+
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.5)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "FORCE_EXIT"
+        assert entry_result.trade.is_open is False
+        assert entry_result.trade.exit_reason is not None and entry_result.trade.exit_reason.value == "FORCE_EXIT"
+        assert executor.active_trade is None
+        # Resting target and stop were cancelled before the market square-off.
+        assert str(entry_result.trade.metadata["target_order_id"]) in order_client.cancelled_order_ids
+        assert str(entry_result.trade.metadata["stop_order_id"]) in order_client.cancelled_order_ids
+        assert any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
+        rows = _trade_rows(tmp_path)
+        assert rows[-1]["event_type"] == "FORCE_EXIT"
+
+    def test_force_exit_uses_protective_fill_and_avoids_double_sell(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, now=_ts("15:15"))
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=154.0, timestamp=_ts("15:15")))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+        # A protective order already filled exactly at the cutoff.
+        order_client.complete_order(str(entry_result.trade.metadata["target_order_id"]), average_price=185.0)
+
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.5)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "TARGET"
+        assert entry_result.trade.exit_price == pytest.approx(185.0)
+        # No emergency market square-off was placed because the position was already flat.
+        assert not any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
+
+    def test_resting_exit_fill_during_cancel_is_not_double_sold(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=StopFillsDuringCancelClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+
+        # Stop SL-M stays TRIGGER PENDING; price hits the stop and the resting order
+        # fills at the broker just as the monitor tries to cancel it.
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=145.0, best_bid=145.0, timestamp=_ts()))
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.5)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "STOP_LOSS"
+        assert entry_result.trade.exit_price == pytest.approx(145.0)
+        # The resting fill was reused — no duplicate emergency market sell was sent.
+        assert not any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
+        failures = _failure_rows(tmp_path)
+        assert any("possible double sell" in row["reason"] for row in failures)
 
 
 class TestKiteOrderClientSafety:

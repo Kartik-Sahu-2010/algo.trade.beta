@@ -62,6 +62,9 @@ class FakeLiveOrderClient:
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
         return self.orders.get(order_id)
 
+    def get_positions(self) -> dict[str, list[dict[str, object]]]:
+        return {"net": []}
+
     def complete_order(self, order_id: str, average_price: Optional[float] = None) -> OrderSnapshot:
         snapshot = self.orders[order_id]
         completed = replace(

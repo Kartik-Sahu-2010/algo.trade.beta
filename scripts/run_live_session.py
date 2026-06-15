@@ -282,6 +282,15 @@ def _expiry_date(raw: Any) -> date:
     return date.fromisoformat(str(raw))
 
 
+def _safe_tick_size(row: Any) -> float:
+    """Instrument tick size from a Kite instruments row, defaulting to 0.05."""
+    try:
+        value = float(row.get("tick_size", 0.0) or 0.0)
+    except Exception:
+        value = 0.0
+    return value if value > 0 else 0.05
+
+
 def resolve_instruments(kite: Any, config: dict[str, Any]) -> list[LiveInstrument]:
     common = config.get("common", config)
     asset_type = str(common.get("asset_type", "Stock / Index"))
@@ -295,7 +304,14 @@ def resolve_instruments(kite: Any, config: dict[str, Any]) -> list[LiveInstrumen
         if matches.empty:
             raise RuntimeError(f"Instrument not found for {exchange}:{symbol}. Use an exact Kite tradingsymbol for live worker.")
         row = matches.iloc[0]
-        return [LiveInstrument(int(row["instrument_token"]), str(row["tradingsymbol"]), exchange)]
+        return [
+            LiveInstrument(
+                int(row["instrument_token"]),
+                str(row["tradingsymbol"]),
+                exchange,
+                tick_size=_safe_tick_size(row),
+            )
+        ]
 
     underlying = str(common.get("opt_underlying", "NIFTY"))
     expiry = _expiry_date(common.get("opt_expiry"))
@@ -325,6 +341,7 @@ def resolve_instruments(kite: Any, config: dict[str, Any]) -> list[LiveInstrumen
                 tradingsymbol=str(row["tradingsymbol"]),
                 exchange="NFO",
                 option_type=side,
+                tick_size=_safe_tick_size(row),
             )
         )
     return subscriptions
@@ -391,10 +408,48 @@ def _strategy_config_for_instrument(
     )
 
 
+def _position_quantity(position: dict[str, Any]) -> int:
+    try:
+        return int(position.get("quantity") or 0)
+    except Exception:
+        return 0
+
+
+def _open_positions_for_subscriptions(positions: Any, subscriptions: list[LiveInstrument]) -> list[dict[str, Any]]:
+    if isinstance(positions, dict):
+        raw_positions = positions.get("net", []) or []
+    elif isinstance(positions, list):
+        raw_positions = positions
+    else:
+        raw_positions = []
+
+    subscribed = {(item.exchange.upper(), item.tradingsymbol.upper()) for item in subscriptions}
+    subscribed_symbols = {item.tradingsymbol.upper() for item in subscriptions}
+    open_positions: list[dict[str, Any]] = []
+    for position in raw_positions:
+        if not isinstance(position, dict) or _position_quantity(position) == 0:
+            continue
+        symbol = str(position.get("tradingsymbol") or position.get("symbol") or "").upper()
+        exchange = str(position.get("exchange") or "").upper()
+        if (exchange and (exchange, symbol) in subscribed) or (not exchange and symbol in subscribed_symbols):
+            open_positions.append(dict(position))
+    return open_positions
+
+
+def _position_summary(positions: list[dict[str, Any]]) -> str:
+    parts = []
+    for position in positions:
+        symbol = position.get("tradingsymbol") or position.get("symbol") or "UNKNOWN"
+        exchange = position.get("exchange") or ""
+        parts.append(f"{exchange}:{symbol} qty={_position_quantity(position)}" if exchange else f"{symbol} qty={_position_quantity(position)}")
+    return ", ".join(parts)
+
+
 def _live_execution_config(config: dict[str, Any]) -> LiveExecutionConfig:
     execution = config.get("execution", {})
     return LiveExecutionConfig(
         entry_bandwidth_points=float(execution.get("entry_bandwidth_points", 1.5)),
+        max_entry_slippage_risk_fraction=float(execution.get("max_entry_slippage_risk_fraction", 0.25)),
         entry_wait_timeout_seconds=float(execution.get("entry_wait_timeout_seconds", 10.0)),
         price_check_interval_ms=int(execution.get("price_check_interval_ms", 100)),
         order_checks_per_second=float(execution.get("order_checks_per_second", 2.0)),
@@ -445,6 +500,7 @@ def _build_strategy_runner(
             order_client,
             audit,
             session_id=session_id,
+            tick_size=instrument.tick_size,
         )
         runtimes.append(
             LiveInstrumentRuntime(
@@ -577,6 +633,51 @@ def run_worker(args: argparse.Namespace) -> int:
             for subscription in subscriptions
         ],
     )
+    if mode == TradingMode.LIVE:
+        startup_order_client = KiteOrderClient(
+            kite,
+            mode=mode,
+            enable_live_trading=app_settings.enable_live_trading,
+            dry_run=False,
+        )
+        try:
+            startup_positions = startup_order_client.get_positions()
+        except Exception as exc:
+            logger.exception("Startup position reconciliation failed session_id={}", args.session_id)
+            status.update(status="ERROR", message="Could not verify existing Kite positions before LIVE startup")
+            log_worker_failure(
+                audit,
+                args.session_id,
+                mode,
+                component="STARTUP_RECONCILIATION",
+                severity="CRITICAL",
+                reason="Unable to verify Kite positions at worker startup",
+                exc=exc,
+                recovery_action="Check Kite positions manually and restart only after confirming there is no untracked subscribed-symbol exposure",
+            )
+            _close_worker_io(status, tick_writer, candle_writer, audit)
+            return 2
+        open_startup_positions = _open_positions_for_subscriptions(startup_positions, subscriptions)
+        if open_startup_positions:
+            summary = _position_summary(open_startup_positions)
+            logger.critical("LIVE startup blocked by existing Kite position(s) session_id={} positions={}", args.session_id, summary)
+            status.update(
+                status="ERROR",
+                message="Existing Kite position detected for subscribed symbol; startup blocked",
+                startup_open_positions=open_startup_positions,
+            )
+            log_worker_failure(
+                audit,
+                args.session_id,
+                mode,
+                component="STARTUP_RECONCILIATION",
+                severity="CRITICAL",
+                reason="Existing Kite position detected for subscribed symbol at worker startup",
+                message=summary,
+                recovery_action="Square off or manually reconcile the open position before starting a new LIVE worker session",
+            )
+            _close_worker_io(status, tick_writer, candle_writer, audit)
+            return 2
     common_config = config.get("common", {})
     execution_config = config.get("execution", {})
     interval = str(common_config.get("timeframe", "3minute"))
@@ -585,12 +686,16 @@ def run_worker(args: argparse.Namespace) -> int:
         or candle_reconcile_interval_seconds(interval)
     )
     candle_lookback_days = int(execution_config.get("candle_lookback_days", DEFAULT_CANDLE_LOOKBACK_DAYS))
+    socket_reconcile_settle_seconds = float(execution_config.get("socket_reconcile_settle_seconds", 3.0))
+    execute_instant = bool(execution_config.get("execute_instant", False))
     logger.info(
-        "Live candle settings session_id={} interval={} reconcile_interval_seconds={} lookback_days={}",
+        "Live candle settings session_id={} interval={} reconcile_interval_seconds={} lookback_days={} socket_reconcile_settle_seconds={} execute_instant={}",
         args.session_id,
         interval,
         reconcile_interval,
         candle_lookback_days,
+        socket_reconcile_settle_seconds,
+        execute_instant,
     )
     reconciler = HistoricalCandleReconciler(kite)
     socket_candle_builder = WebSocketCandleBuilder(subscriptions, interval)
@@ -825,11 +930,16 @@ def run_worker(args: argparse.Namespace) -> int:
                 first_candle_at, last_candle_at = _candle_period(snapshot_rows)
                 socket_first_at, socket_last_at = _candle_period(socket_rows)
                 candle_writer.write_snapshot(snapshot_rows)
-                execution_results = (
-                    strategy_runner.process_snapshot(snapshot_rows, ist_now())
-                    if initial_reconcile_done
-                    else []
-                )
+                # Default (execute_instant=False): execution runs ONLY on official Kite reconciled
+                # candles so live entries match the backtest. A socket-built candle (tick-derived
+                # OHLC) drives the chart and pulls the next official reconcile forward.
+                # execute_instant=True: act on the tick-built candle immediately (lowest latency,
+                # may differ slightly from backtest). Periodic reconciliation keeps running either way.
+                socket_execution_results: list[Any] = []
+                if initial_reconcile_done and execute_instant:
+                    socket_execution_results = strategy_runner.process_snapshot(snapshot_rows, ist_now())
+                elif initial_reconcile_done:
+                    next_reconcile_at = min(next_reconcile_at, current_time + socket_reconcile_settle_seconds)
                 status.update(
                     status="RUNNING",
                     candle_count=len(snapshot_rows),
@@ -840,22 +950,29 @@ def run_worker(args: argparse.Namespace) -> int:
                     candle_source="WEBSOCKET_TICKS",
                     candle_timeframe=interval,
                     candle_lookback_days=candle_lookback_days,
-                    last_execution_results=[item.status for item in execution_results],
+                    execute_instant=execute_instant,
+                    last_execution_results=[item.status for item in socket_execution_results],
                     message=(
-                        "WebSocket closed candle written and strategy runner processed snapshot"
+                        (
+                            "WebSocket closed candle executed instantly"
+                            if execute_instant
+                            else "WebSocket closed candle written; prompt official reconcile scheduled for strategy execution"
+                        )
                         if initial_reconcile_done
                         else "WebSocket closed candle written; waiting for historical warmup before strategy execution"
                     ),
                 )
                 logger.info(
-                    "Socket candle batch processed session_id={} socket_rows={} snapshot_rows={} socket_from={} socket_to={} execution_results={} warmed_up={}",
+                    "Socket candle batch processed session_id={} socket_rows={} snapshot_rows={} socket_from={} socket_to={} warmed_up={} execute_instant={} execution_results={} next_reconcile_in={:.1f}s",
                     args.session_id,
                     len(socket_rows),
                     len(snapshot_rows),
                     socket_first_at,
                     socket_last_at,
-                    [item.status for item in execution_results],
                     initial_reconcile_done,
+                    execute_instant,
+                    [item.status for item in socket_execution_results],
+                    max(0.0, next_reconcile_at - time.monotonic()),
                 )
             status.update(heartbeat_at=ist_now().isoformat())
             time.sleep(1)

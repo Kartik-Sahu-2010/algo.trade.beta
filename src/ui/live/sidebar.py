@@ -460,6 +460,20 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             key="live_entry_bandwidth_points",
             disabled=disabled,
             on_change=persist_current_live_state,
+            help="Floor for the live entry slippage band, in price points.",
+        )
+        max_entry_slippage_fraction = st.number_input(
+            "Max entry slippage (× risk)",
+            min_value=0.0,
+            step=0.05,
+            key="live_max_entry_slippage_risk_fraction",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+            help=(
+                "Caps how far above the strategy entry a live fill may chase, as a "
+                "fraction of the trade's risk (entry − stop). Effective cap = entry + "
+                "max(bandwidth pts, fraction × risk). Bounds R:R degradation vs backtest."
+            ),
         )
         wait_col, order_timeout_col = st.columns(2)
         with wait_col:
@@ -481,28 +495,15 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
                 on_change=persist_current_live_state,
             )
 
-        watch_col, poll_col = st.columns(2)
-        with watch_col:
-            watchdog_ms = st.number_input(
-                "Tick watchdog ms",
-                min_value=10,
-                max_value=1000,
-                step=10,
-                key="live_tick_watchdog_interval_ms",
-                disabled=disabled,
-                on_change=persist_current_live_state,
-                help="WebSocket ticks are evaluated immediately. This only wakes the loop if no tick arrives.",
-            )
-        with poll_col:
-            order_poll = st.number_input(
-                "Order poll/sec",
-                min_value=0.5,
-                max_value=20.0,
-                step=0.5,
-                key="live_order_checks_per_second",
-                disabled=disabled,
-                on_change=persist_current_live_state,
-            )
+        order_poll = st.number_input(
+            "Order poll/sec",
+            min_value=0.5,
+            max_value=20.0,
+            step=0.5,
+            key="live_order_checks_per_second",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+        )
 
         exit_col, retry_col = st.columns(2)
         with exit_col:
@@ -574,8 +575,8 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
 
     return LiveExecutionFormValues(
         entry_bandwidth_points=float(entry_bandwidth),
+        max_entry_slippage_risk_fraction=float(max_entry_slippage_fraction),
         entry_wait_timeout_seconds=float(entry_wait),
-        tick_watchdog_interval_ms=int(watchdog_ms),
         order_checks_per_second=float(order_poll),
         entry_order_timeout_seconds=float(entry_order_timeout),
         exit_timeout_seconds=float(exit_timeout),
@@ -593,13 +594,13 @@ def _live_chart_controls(mode: TradingMode) -> LiveChartFormValues:
     disabled = mode == TradingMode.BACKTEST
     previous_day_options = [0, 1, 2, 3, 4, 5]
     refresh_options = [15, 30, 60]
+    socket_settle_options = [2, 3, 4, 5, 6, 10, 15, 20, 30]
     if st.session_state.get("live_chart_previous_days") not in previous_day_options:
         st.session_state["live_chart_previous_days"] = 0
     if st.session_state.get("live_chart_refresh_seconds") not in refresh_options:
         st.session_state["live_chart_refresh_seconds"] = 30
-    reconcile_seconds_value = int(st.session_state.get("live_chart_reconcile_seconds", 60) or 60)
-    if reconcile_seconds_value < 15 or reconcile_seconds_value > 900:
-        st.session_state["live_chart_reconcile_seconds"] = 60
+    if st.session_state.get("live_socket_reconcile_settle_seconds") not in socket_settle_options:
+        st.session_state["live_socket_reconcile_settle_seconds"] = 3
 
     with st.expander("\uf201 Live Chart & Reconciliation", expanded=mode != TradingMode.BACKTEST):
         previous_days = st.selectbox(
@@ -619,24 +620,40 @@ def _live_chart_controls(mode: TradingMode) -> LiveChartFormValues:
             on_change=persist_current_live_state,
             help="The chart section refreshes on clock boundaries: 15/30/45/59 for 15s, 30/59 for 30s, and 59 for 60s.",
         )
-        reconcile_seconds = st.number_input(
-            "Historical reconciliation sec",
-            min_value=15,
-            max_value=900,
-            step=15,
-            key="live_chart_reconcile_seconds",
+        execute_instant = st.checkbox(
+            "Execute instantly on socket candle",
+            key="live_execute_instant",
             disabled=disabled,
             on_change=persist_current_live_state,
-            help="Passed to the worker on the next Paper/Live start. WebSocket ticks still update candles immediately.",
+            help=(
+                "ON: place orders the moment a WebSocket candle closes, using tick-built OHLC "
+                "(lowest latency, but the entry can differ slightly from the backtest). "
+                "OFF: wait the settle delay below and execute on the official Kite candle (backtest-faithful). "
+                "Periodic reconciliation keeps refreshing candles either way."
+            ),
+        )
+        socket_settle = st.selectbox(
+            "Socket reconcile settle sec",
+            socket_settle_options,
+            format_func=lambda seconds: f"{seconds}s",
+            key="live_socket_reconcile_settle_seconds",
+            disabled=disabled or bool(execute_instant),
+            on_change=persist_current_live_state,
+            help=(
+                "Used only when 'Execute instantly' is OFF. After a WebSocket candle closes, wait this "
+                "long before the official Kite reconcile that drives execution (lets the historical API "
+                "publish the just-closed candle). The periodic reconcile interval is derived from the timeframe."
+            ),
         )
         if disabled:
             st.caption("Backtest mode uses the selected historical date range.")
         else:
-            st.caption("Changing reconciliation/window applies to the next worker start; refresh timing applies to this chart section.")
+            st.caption("Instant/settle/window apply to the next worker start; refresh timing applies to this chart section.")
     return LiveChartFormValues(
         previous_days=int(previous_days),
         refresh_seconds=int(refresh_seconds),
-        historical_reconcile_interval_seconds=int(reconcile_seconds),
+        socket_reconcile_settle_seconds=int(socket_settle),
+        execute_instant=bool(execute_instant),
     )
 
 
@@ -648,7 +665,8 @@ def _persist_values(execution: LiveExecutionFormValues, chart: LiveChartFormValu
             **execution.__dict__,
             "chart_previous_days": chart.previous_days,
             "chart_refresh_seconds": chart.refresh_seconds,
-            "chart_reconcile_seconds": chart.historical_reconcile_interval_seconds,
+            "socket_reconcile_settle_seconds": chart.socket_reconcile_settle_seconds,
+            "execute_instant": chart.execute_instant,
         }
     )
     save_live_form_state(live_payload)

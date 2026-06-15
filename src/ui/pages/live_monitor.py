@@ -23,6 +23,7 @@ import pandas as pd
 
 from src.core.enums import TradingMode
 from src.core.logger import get_logger
+from src.engine.live_candles import reconcile_interval_seconds
 from src.engine.live_session import (
     LiveWorkerState,
     is_process_running,
@@ -111,7 +112,7 @@ def _run_live_mock(values: LiveMonitorFormValues, scenario: str, audit_dir: str)
         "--exit-timeout",
         str(execution.exit_timeout_seconds),
         "--watchdog-ms",
-        str(execution.tick_watchdog_interval_ms),
+        str(100),
         "--order-checks-per-second",
         str(execution.order_checks_per_second),
         "--tick-buffer",
@@ -221,15 +222,16 @@ def _worker_config_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
         },
         "execution": {
             "entry_bandwidth_points": execution.entry_bandwidth_points,
+            "max_entry_slippage_risk_fraction": execution.max_entry_slippage_risk_fraction,
             "entry_wait_timeout_seconds": execution.entry_wait_timeout_seconds,
-            "price_check_interval_ms": execution.tick_watchdog_interval_ms,
             "order_checks_per_second": execution.order_checks_per_second,
             "entry_order_timeout_seconds": execution.entry_order_timeout_seconds,
             "exit_timeout_seconds": execution.exit_timeout_seconds,
             "exit_retry_delay_seconds": execution.exit_retry_delay_seconds,
             "tick_buffer_points": execution.tick_buffer_points,
             "max_tick_age_seconds": execution.max_tick_age_seconds,
-            "historical_reconcile_interval_seconds": chart.historical_reconcile_interval_seconds,
+            "socket_reconcile_settle_seconds": chart.socket_reconcile_settle_seconds,
+            "execute_instant": chart.execute_instant,
             "candle_lookback_days": chart.previous_days,
             "audit_log_dir": execution.audit_log_dir,
             "place_target_order": execution.place_target_order,
@@ -404,6 +406,28 @@ def _first_numeric(row: pd.Series, columns: list[str]) -> Any:
     return pd.NA
 
 
+def _first_present_value(row: pd.Series, columns: list[str]) -> Any:
+    for column in columns:
+        if column not in row:
+            continue
+        value = row.get(column)
+        if value is None:
+            continue
+        try:
+            if pd.isna(value):
+                continue
+        except TypeError:
+            pass
+        text = str(value).strip()
+        if not text or text.lower() in {"nan", "nat", "none"}:
+            continue
+        return value
+    return pd.NA
+
+
+_LIVE_CHART_EXIT_EVENTS = {"TARGET_HIT", "STOP_HIT", "FORCE_EXIT", "FORCE_EXIT_SKIPPED"}
+
+
 def _live_trade_audit_to_chart_trades(audit_df: pd.DataFrame, status: dict[str, Any], symbol: str) -> pd.DataFrame:
     if audit_df.empty or "symbol" not in audit_df.columns:
         return pd.DataFrame()
@@ -429,7 +453,7 @@ def _live_trade_audit_to_chart_trades(audit_df: pd.DataFrame, status: dict[str, 
             {
                 "trade_id": trade_id,
                 "symbol": _clean_audit_value(row.get("symbol")),
-                "entry_time": row.get("event_time") or row.get("candle_time"),
+                "entry_time": _first_present_value(row, ["candle_time", "signal_time", "event_time"]),
                 "entry_price": _first_numeric(row, ["actual_entry_price", "live_buy_price", "strategy_entry"]),
                 "stop_loss": _first_numeric(row, ["stop_loss", "setup_low"]),
                 "target": _first_numeric(row, ["target_price"]),
@@ -443,13 +467,13 @@ def _live_trade_audit_to_chart_trades(audit_df: pd.DataFrame, status: dict[str, 
 
     for _, row in filtered.iterrows():
         event_type = _clean_audit_value(row.get("event_type")).upper()
-        if event_type not in {"TARGET_HIT", "STOP_HIT"}:
+        if event_type not in _LIVE_CHART_EXIT_EVENTS:
             continue
         trade_id = _clean_audit_value(row.get("trade_id"))
         if not trade_id or trade_id not in open_by_id:
             continue
         row_index = open_by_id[trade_id]
-        rows[row_index]["exit_time"] = row.get("event_time") or row.get("candle_time")
+        rows[row_index]["exit_time"] = _first_present_value(row, ["event_time", "candle_time"])
         rows[row_index]["exit_price"] = _first_numeric(row, ["exit_price", "ltp"])
         rows[row_index]["pnl"] = _first_numeric(row, ["pnl"])
 
@@ -951,7 +975,7 @@ def _load_live_chart_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
     chart_timeframe = str(status.get("candle_timeframe") or values.common.timeframe)
     status_reconcile_seconds = status.get("reconcile_interval_seconds") if status.get("candle_timeframe") else None
     worker_reconcile_seconds = int(
-        float(status_reconcile_seconds or values.chart.historical_reconcile_interval_seconds)
+        float(status_reconcile_seconds or reconcile_interval_seconds(values.common.timeframe))
     )
     candle_path = _active_candle_path(state, status)
     df = pd.DataFrame()
@@ -963,7 +987,7 @@ def _load_live_chart_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
             values.common.symbol,
             values.common.timeframe,
             values.chart.previous_days,
-            values.chart.historical_reconcile_interval_seconds,
+            values.chart.socket_reconcile_settle_seconds,
         ),
         "state": state,
         "status": status,
@@ -984,7 +1008,7 @@ def _live_chart_snapshot(values: LiveMonitorFormValues, reload_snapshot: bool) -
         values.common.symbol,
         values.common.timeframe,
         values.chart.previous_days,
-        values.chart.historical_reconcile_interval_seconds,
+        values.chart.socket_reconcile_settle_seconds,
     )
     cache_missing = not isinstance(cached, dict)
     settings_changed = not cache_missing and cached.get("settings_key") != expected_settings
@@ -1255,7 +1279,7 @@ def _render_execution_controls(execution: LiveExecutionFormValues) -> None:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entry Bandwidth", f"{execution.entry_bandwidth_points:g} pts")
     c2.metric("Entry Wait", f"{execution.entry_wait_timeout_seconds:g}s")
-    c3.metric("Tick Watchdog", f"{execution.tick_watchdog_interval_ms} ms")
+    c3.metric("Max Slippage", f"{execution.max_entry_slippage_risk_fraction:g}× risk")
     c4.metric("Order Poll", f"{execution.order_checks_per_second:g}/sec")
 
     c5, c6, c7, c8 = st.columns(4)
@@ -1271,7 +1295,7 @@ def _render_execution_controls(execution: LiveExecutionFormValues) -> None:
 def _render_readiness(values: LiveMonitorFormValues, kite_connected: bool, live_gate_env: bool) -> None:
     readiness = [
         ("Mock runner", True, "Entry wait, target, stop, emergency exit, and audit CSVs can be tested now."),
-        ("Event-driven ticks", True, f"Ticks are handled immediately; {values.execution.tick_watchdog_interval_ms} ms is only the stale-tick watchdog."),
+        ("Event-driven ticks", True, "Ticks are handled immediately on every WebSocket update."),
         ("WebSocket start/stop", True, "The dashboard launches a separate KiteTicker worker with persistent session status."),
         ("Order safety gate", True, "Real orders require LIVE mode plus ENABLE_LIVE_TRADING=true."),
         ("Audit path", True, f"CSV logs write under {values.execution.audit_log_dir}."),

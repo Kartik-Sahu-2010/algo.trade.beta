@@ -29,6 +29,11 @@ from src.ui.pages import (
     strategy_config,
     trade_journal,
 )
+from src.ui.strategy_registry_sync import apply_persisted_registry_state
+
+# Replay persisted Strategy Manager choices before any page reads the registry,
+# so an unregistered strategy does not reappear after a restart.
+apply_persisted_registry_state()
 
 st.set_page_config(
     page_title="AlgoTrade Beta",

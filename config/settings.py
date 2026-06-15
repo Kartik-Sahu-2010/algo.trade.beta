@@ -91,6 +91,15 @@ class LiveExecutionConfig(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LIVE_", env_file=".env", extra="ignore")
 
     entry_bandwidth_points: float = Field(default=1.5, ge=0)
+    max_entry_slippage_risk_fraction: float = Field(
+        default=0.25,
+        ge=0,
+        description=(
+            "Caps live entry slippage relative to the trade's own risk so the "
+            "accepted band scales across instruments and bounds R:R degradation. "
+            "Effective entry cap = entry + max(entry_bandwidth_points, fraction * risk)."
+        ),
+    )
     entry_wait_timeout_seconds: float = Field(default=10.0, ge=0)
     price_check_interval_ms: int = Field(default=100, ge=10, le=1000)
     order_checks_per_second: float = Field(default=2.0, gt=0, le=20)

@@ -115,3 +115,116 @@ def test_live_trade_audit_maps_entry_stop_target_for_chart_markers():
     assert trades.iloc[0]["target"] == 174.0
     assert trades.iloc[0]["exit_price"] == 174.0
     assert trades.iloc[0]["pnl"] == 1800.0
+
+
+def test_live_trade_audit_anchors_entry_markers_to_signal_candle_time():
+    audit_df = pd.DataFrame(
+        [
+            {
+                "event_time": "2026-06-15T14:46:00+05:30",
+                "candle_time": "2026-06-15T14:40:00+05:30",
+                "session_id": "session-a",
+                "trade_id": "trade-1",
+                "event_type": "ENTRY_FILLED",
+                "symbol": "NIFTY26JUN25000CE",
+                "actual_entry_price": 112.0,
+                "stop_loss": 108.0,
+                "target_price": 127.0,
+                "quantity": 75,
+            },
+            {
+                "event_time": "2026-06-15T14:55:00+05:30",
+                "candle_time": "2026-06-15T14:40:00+05:30",
+                "session_id": "session-a",
+                "trade_id": "trade-1",
+                "event_type": "STOP_HIT",
+                "symbol": "NIFTY26JUN25000CE",
+                "exit_price": 108.0,
+                "pnl": -280.0,
+            },
+        ]
+    )
+
+    trades = _live_trade_audit_to_chart_trades(
+        audit_df,
+        {"session_id": "session-a"},
+        "NIFTY26JUN25000CE",
+    )
+
+    assert len(trades) == 1
+    assert trades.iloc[0]["entry_time"].isoformat() == "2026-06-15T14:40:00+05:30"
+    assert trades.iloc[0]["exit_time"].isoformat() == "2026-06-15T14:55:00+05:30"
+
+
+def test_live_trade_audit_maps_force_exit_for_chart_markers():
+    audit_df = pd.DataFrame(
+        [
+            {
+                "event_time": "2026-06-15T10:00:00+05:30",
+                "session_id": "session-a",
+                "trade_id": "trade-1",
+                "event_type": "ENTRY_FILLED",
+                "symbol": "NIFTY26JUN25000CE",
+                "actual_entry_price": 150.0,
+                "stop_loss": 144.0,
+                "target_price": 174.0,
+                "quantity": 75,
+            },
+            {
+                "event_time": "2026-06-15T15:10:00+05:30",
+                "session_id": "session-a",
+                "trade_id": "trade-1",
+                "event_type": "FORCE_EXIT",
+                "symbol": "NIFTY26JUN25000CE",
+                "exit_price": 160.0,
+                "pnl": 750.0,
+            },
+        ]
+    )
+
+    trades = _live_trade_audit_to_chart_trades(
+        audit_df,
+        {"session_id": "session-a"},
+        "NIFTY26JUN25000CE",
+    )
+
+    assert len(trades) == 1
+    assert trades.iloc[0]["exit_price"] == 160.0
+    assert trades.iloc[0]["pnl"] == 750.0
+
+
+def test_live_trade_audit_does_not_map_pending_force_exit_as_closed():
+    audit_df = pd.DataFrame(
+        [
+            {
+                "event_time": "2026-06-15T10:00:00+05:30",
+                "session_id": "session-a",
+                "trade_id": "trade-1",
+                "event_type": "ENTRY_FILLED",
+                "symbol": "NIFTY26JUN25000CE",
+                "actual_entry_price": 150.0,
+                "stop_loss": 144.0,
+                "target_price": 174.0,
+                "quantity": 75,
+            },
+            {
+                "event_time": "2026-06-15T15:10:00+05:30",
+                "session_id": "session-a",
+                "trade_id": "trade-1",
+                "event_type": "FORCE_EXIT_PENDING",
+                "symbol": "NIFTY26JUN25000CE",
+                "exit_price": 160.0,
+                "pnl": 750.0,
+            },
+        ]
+    )
+
+    trades = _live_trade_audit_to_chart_trades(
+        audit_df,
+        {"session_id": "session-a"},
+        "NIFTY26JUN25000CE",
+    )
+
+    assert len(trades) == 1
+    assert pd.isna(trades.iloc[0]["exit_price"])
+    assert pd.isna(trades.iloc[0]["exit_time"])

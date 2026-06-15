@@ -16,6 +16,7 @@ import pytz
 from src.data.base import MarketDataProvider
 from src.data.cache import DataCache
 from src.core.exceptions import DataError
+from src.core.time_utils import ist_now
 
 logger = get_logger(__name__)
 
@@ -122,10 +123,19 @@ class KiteDataProvider(MarketDataProvider):
         to_date: date,
         interval: str = "5minute",
     ) -> pd.DataFrame:
-        # Try cache first
-        cached = self._cache.get(instrument_token, from_date, to_date, interval)
-        if cached is not None:
-            return cached
+        active_range = to_date >= ist_now().date()
+        if active_range:
+            self._cache.invalidate(instrument_token, from_date, to_date, interval)
+            logger.info(
+                "Bypassing historical cache for active range token {} [{} → {}]",
+                instrument_token,
+                from_date,
+                to_date,
+            )
+        else:
+            cached = self._cache.get(instrument_token, from_date, to_date, interval)
+            if cached is not None:
+                return cached
 
         # Chunked download to stay within Kite's per-request limits
         max_days = _MAX_DAYS_PER_REQUEST.get(interval, 60)
@@ -155,7 +165,15 @@ class KiteDataProvider(MarketDataProvider):
         df.drop_duplicates(subset=["timestamp"], inplace=True)
         df.reset_index(drop=True, inplace=True)
 
-        self._cache.set(df, instrument_token, from_date, to_date, interval)
+        if active_range:
+            logger.info(
+                "Skipped cache write for active range token {} [{} → {}]",
+                instrument_token,
+                from_date,
+                to_date,
+            )
+        else:
+            self._cache.set(df, instrument_token, from_date, to_date, interval)
         logger.info(
             "Downloaded {} rows for token {} [{} → {}]",
             len(df),

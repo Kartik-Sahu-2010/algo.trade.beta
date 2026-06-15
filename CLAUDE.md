@@ -111,6 +111,34 @@ Any state → IDLE when:
 - `OPTIMISTIC`: target wins in same-candle conflict
 - `INTRABAR_UNKNOWN`: mark trade as AMBIGUOUS
 
+### Live / Paper Execution Parity
+
+The live executor (`src/engine/live_execution.py`) and worker (`scripts/run_live_session.py`)
+mirror the backtest trade rules above, with these real-market adaptations. Keep them aligned:
+
+- **Force exit (15:10)**: `LiveSignalExecutor.monitor_trade_until_exit` squares off any open trade
+  at/after `force_exit_hour:force_exit_minute` — cancels the resting target/stop, exits at market,
+  records PnL, and clears `active_trade`. Do **not** rely on broker intraday auto-square-off. The
+  injectable `now` clock on the executor exists so this is testable; never replace it with wall-clock
+  reads inside the monitor.
+- **Strategy runs on official candles only**: signals are executed from `KITE_HISTORICAL_RECONCILE`
+  candles, not WebSocket-built ones. A closed socket candle only updates the chart and pulls the next
+  reconcile forward (`socket_reconcile_settle_seconds`). Never route socket-built OHLC into
+  `process_snapshot` for execution.
+- **Entry cap is risk-relative**: `entry_cap = entry + max(entry_bandwidth_points,
+  max_entry_slippage_risk_fraction × risk)`. Live fills at the candle close are unattainable, so the
+  cap bounds adverse slippage relative to the trade's own risk. Backtest remains the idealised
+  benchmark; expect (and accept) fewer/different live entries than backtest.
+- **Exit cancellation is verified (no native OCO)**: target and stop rest simultaneously. Always
+  cancel-then-re-check; if a resting order filled during the cancel, reuse that fill instead of
+  sending another market order, and emit a CRITICAL failure if a double sell is suspected. Use
+  `_cancel_order_verified` for any exit-order cancellation.
+- **All priced orders are rounded to the instrument tick size** (`round_to_tick`, tick captured into
+  `LiveInstrument` at resolution) or Kite rejects them as "Invalid price". BUY entry limit rounds
+  **down** (never exceed the cap); target and stop round to **nearest**. Exit levels are rounded once
+  in `_open_trade` so the resting orders, the tick monitor, and PnL accounting share the same prices.
+  MARKET/force-exit orders carry no price and are always tick-safe.
+
 ---
 
 ## Adding a New Strategy

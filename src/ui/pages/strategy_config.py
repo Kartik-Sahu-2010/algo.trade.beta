@@ -15,6 +15,7 @@ from config.settings import StrategyConfig
 from src.core.enums import TradingMode
 from src.data import persistence as _db
 from src.strategies import registry as strategy_registry
+from src.ui import strategy_registry_sync
 
 _REGISTRY_API = ("discover_strategy_candidates", "register_discovered_strategy", "unregister_strategy")
 if not all(hasattr(strategy_registry, name) for name in _REGISTRY_API):
@@ -186,6 +187,7 @@ def _register_from_ui(key: str) -> None:
     except Exception as exc:
         st.error(f"Could not register strategy: {exc}")
         return
+    strategy_registry_sync.record_register(definition.key)
     st.session_state["bt_strategy_key"] = definition.key
     st.success(f"Registered {definition.name}.")
     st.rerun()
@@ -197,6 +199,7 @@ def _unregister_from_ui(key: str) -> None:
     except Exception as exc:
         st.error(f"Could not unregister strategy: {exc}")
         return
+    strategy_registry_sync.record_unregister(key)
     if st.session_state.get("bt_strategy_key") == key:
         st.session_state["bt_strategy_key"] = _fallback_strategy_key()
     st.success(f"Unregistered {definition.name}.")

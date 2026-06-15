@@ -26,6 +26,9 @@ class LiveOrderClient(Protocol):
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
         """Return the latest known order state."""
 
+    def get_positions(self) -> Any:
+        """Return current broker positions for startup safety checks."""
+
 
 class KiteOrderClient:
     """Kite Connect implementation of the live order client."""
@@ -137,6 +140,9 @@ class KiteOrderClient:
         except Exception as exc:
             logger.error("[KITE ORDER] status lookup failed order_id={}: {}", order_id, exc)
         return None
+
+    def get_positions(self) -> Any:
+        return self._kite.positions()
 
     def _assert_order_allowed(self) -> None:
         if self.dry_run:

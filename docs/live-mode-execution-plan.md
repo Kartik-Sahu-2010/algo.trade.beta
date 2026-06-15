@@ -10,6 +10,11 @@ It is a design plan only. Implementation should happen after review and approval
 - Each worker writes a frozen `config.json`, `status.json`, `worker.log`, and `ticks.csv` under `data/live_sessions/YYYY-MM-DD/<session_id>/`.
 - The worker reconciles closed Kite historical candles every 180 seconds by default and writes the latest snapshot to `candles.csv` beside `ticks.csv`.
 - After startup warmup, the worker calculates daily-reset EMAs on reconciled closed candles, calls the selected strategy, validates risk, and routes new signals to the live executor.
+- **Strategy execution runs only on official Kite reconciled candles by default.** WebSocket-built candles drive the live chart and, when one closes, pull the next official reconcile forward (`socket_reconcile_settle_seconds`, default 3s, selectable 2–30s in the left panel) so entries act on the same OHLC the backtest sees rather than tick-derived OHLC. The periodic reconcile interval is derived automatically from the timeframe.
+- **`execute_instant` flag (left-panel checkbox, default off).** When ON, orders execute the moment a WebSocket candle closes using tick-built OHLC — lowest latency, but the entry can diverge slightly from the backtest. Periodic reconciliation still runs to correct candles/EMAs. When OFF, the settle-then-official-reconcile path above applies. All of these (including the settle seconds and the flag) persist to SQLite (`live_form` setting).
+- **The exit monitor enforces the 15:10 force-exit (square-off) in Paper and Live**, matching the backtest. At/after the configured force-exit time an open trade is squared off at market after cancelling its resting target/stop; PnL is recorded and `active_trade` is cleared. This runs ahead of broker intraday auto-square-off.
+- **Live entry slippage is bounded relative to trade risk**, not by a fixed point band (see Entry Bandwidth Rule).
+- **Opposite/stale exit cancellations are verified.** A resting order that fills while being cancelled is detected and reused instead of placing a duplicate market order, and a CRITICAL failure row is written if a double sell is suspected.
 - PAPER mode uses real Kite ticks/candles with fake in-process orders; LIVE mode uses `KiteOrderClient` and remains blocked unless live gates are open.
 - Option `BOTH` subscribes to both CE and PE tokens in the WebSocket worker.
 
@@ -69,16 +74,19 @@ The left panel should be shared across Backtest, Paper, and Live modes, with add
 
 | Parameter | Default | Notes |
 |---|---:|---|
-| Entry bandwidth points | `1.5` | Maximum adverse buy price above strategy entry. |
+| Entry bandwidth points | `1.5` | Floor of the adverse buy-price band above strategy entry, in points. |
+| Max entry slippage (× risk) | `0.25` | Adverse slippage cap as a fraction of trade risk (entry − stop). Effective cap = entry + max(bandwidth pts, fraction × risk). Scales across instruments and bounds R:R degradation vs backtest. |
 | Entry wait timeout seconds | `10` | If price is above the entry cap, wait this long for it to return into range. |
-| Tick watchdog interval ms | `100` | WebSocket ticks are evaluated immediately; this is only the no-new-tick timeout wakeup. |
+| Tick watchdog interval ms | `100` (fixed) | No longer a left-panel control; the worker uses a fixed 100 ms. WebSocket ticks are still evaluated immediately — this is only the no-new-tick timeout wakeup. |
 | Order checks per second | `2` | Poll Kite order status twice per second by default; separate from WebSocket tick handling. |
 | Entry order timeout seconds | `5` | How long a placed entry limit order can remain pending. |
 | Stale quote limit seconds | `2` | Ignore the latest WebSocket quote if it is older than this, so entries/exits do not act on stale prices when ticks pause. |
 | Exit slippage points | configurable | Used for non-target emergency exits. |
 | Exit timeout seconds | `2` to `5` | Shorter than entry timeout. Exits are safety critical. |
 | Emergency market exit | `true` | Convert or place market exit after exit timeout when required. |
-| Historical reconcile interval seconds | `180` | Run Kite historical candle API every 3 minutes. |
+| Historical reconcile interval seconds | auto | Derived from the timeframe (e.g. 60s for `minute`, 180s for `3minute`); no longer a left-panel control. |
+| Execute instantly on socket candle | `false` | Left-panel checkbox. ON: execute orders the instant a WebSocket candle closes (tick-built OHLC, lowest latency, may differ slightly from backtest). OFF: wait the settle delay and execute on the official Kite candle (backtest-faithful). Periodic reconciliation keeps running either way. |
+| Socket reconcile settle seconds | `3` | Left-panel selectbox (2/3/4/5/6/10/15/20/30). Used only when 'Execute instantly' is OFF. After a WebSocket candle closes, delay this long before the prompt official reconcile that drives execution (lets Kite's historical API populate the just-closed candle). |
 | No tick warning seconds | configurable | Warn if WebSocket heartbeat stops. |
 | Prevent system sleep | `true` on macOS | Launch runner through `caffeinate`. |
 
@@ -104,7 +112,7 @@ Dashboard parameters must be wired end to end:
 4. Execution manager behavior.
 5. CSV audit log value.
 
-For example, changing `Tick watchdog interval ms` in the dashboard changes how often the runner wakes when no WebSocket tick arrives. It must not delay reaction to a real incoming tick.
+For example, changing `Order poll/sec` in the dashboard changes how often the runner polls Kite order status. It must not delay reaction to a real incoming tick.
 
 ## Developer Mock Run
 
@@ -158,18 +166,25 @@ For a BUY signal from the original strategy:
 
 ```text
 strategy_entry = signal.entry_price
-entry_cap = strategy_entry + entry_bandwidth_points
+risk          = strategy_entry - signal.stop_loss            # entry to setup low
+entry_cap     = strategy_entry + max(entry_bandwidth_points,
+                                     max_entry_slippage_risk_fraction * risk)
 ```
 
-The entry bandwidth is an adverse slippage cap only.
+The entry cap is an adverse slippage cap only. A fixed point band is meaningless
+across instruments of different price scales, so the allowance scales with the
+trade's own risk; `entry_bandwidth_points` stays as a floor for tiny-risk setups.
+Because the strategy stop and target are fixed price levels, capping the entry
+this way keeps the realised R:R bounded versus the backtest (which fills at the
+unattainable candle close).
 
 If the market is below the strategy entry, that is favorable for a BUY and should not be rejected.
 
 ### Rule
 
 ```text
-Allow BUY entry if current_executable_buy_price <= strategy_entry + entry_bandwidth_points
-If current_executable_buy_price > strategy_entry + entry_bandwidth_points,
+Allow BUY entry if current_executable_buy_price <= entry_cap
+If current_executable_buy_price > entry_cap,
 wait up to entry_wait_timeout_seconds for price to return into range.
 Skip BUY entry only if timeout expires while price is still above the cap.
 ```
@@ -180,19 +195,20 @@ There is no lower-bound rejection.
 
 ```text
 Strategy entry = 155
+Stop loss      = 145   ->  risk = 10
 Entry bandwidth = 1.5
-Entry cap = 156.5
+Max slippage   = 0.25 * 10 = 2.5   ->  cap allowance = max(1.5, 2.5) = 2.5
+Entry cap      = 157.5
 ```
 
 | Current market buy price | Decision | Reason |
 |---:|---|---|
 | 152.00 | Buy allowed | Favorable price. |
-| 154.00 | Buy allowed | Favorable price. |
 | 155.00 | Buy allowed | At strategy entry. |
-| 156.25 | Buy allowed | Within adverse bandwidth. |
-| 156.50 | Buy allowed | At cap. |
-| 156.55 | Wait up to 10 seconds | Above cap; enter only if it returns to 156.5 or lower. |
-| 157.00 | Wait up to 10 seconds | Above cap; skip if timeout expires. |
+| 156.50 | Buy allowed | Within risk-relative band. |
+| 157.50 | Buy allowed | At cap. |
+| 157.55 | Wait up to 10 seconds | Above cap; enter only if it returns to 157.5 or lower. |
+| 160.00 | Wait up to 10 seconds | Above cap; skip if timeout expires. |
 
 If price returns into range during the wait window, entry is allowed immediately.
 If price does not return into range within `10` seconds by default, the trade is skipped.
@@ -213,13 +229,20 @@ The entry gate should use the best available executable buy estimate.
 After the price passes the gate:
 
 ```text
-limit_price = min(entry_cap, current_executable_buy_price + tick_buffer)
+limit_price = round_down_to_tick(min(entry_cap, current_executable_buy_price + tick_buffer))
 ```
 
 The goal is to buy as close as possible to the current favorable price without allowing the order to fill above the configured cap.
 
 If tick buffer is `0`, the system places the limit exactly at the current executable price.
 If tick buffer is one tick, the order has a slightly better chance of filling while still respecting the cap.
+
+**Tick rounding (required, or Kite rejects "Invalid price").** Every priced order is snapped to the
+instrument's tick size (captured into `LiveInstrument` from `kite.instruments()`): the BUY entry limit
+rounds **down** (never above the cap), and the target limit and stop trigger round to the **nearest**
+tick. Target/stop are rounded once in `_open_trade` so the resting orders, the tick monitor, and PnL
+accounting all use the same broker-acceptable price. Market and force-exit orders carry no price and
+need no rounding.
 
 ## Entry Flow
 
