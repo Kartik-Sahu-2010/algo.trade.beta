@@ -34,6 +34,9 @@ htmlcov/
 # ── Data & cache ──────────────────────────────────────────────────────────────
 data/cache/
 data/samples/
+data/live_sessions/
+data/algo_trade.db
+data/algo_trade.db-*
 *.parquet
 *.feather
 *.csv.gz
