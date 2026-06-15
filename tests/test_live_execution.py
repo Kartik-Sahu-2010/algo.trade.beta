@@ -158,6 +158,23 @@ class StopFillsDuringCancelClient(FakeLiveOrderClient):
         return super().cancel_order(order_id, variety)
 
 
+class StopCancelRaisesAfterFillClient(FakeLiveOrderClient):
+    """SL-M fills at the broker, so the cancel call itself is rejected (raises).
+
+    Mirrors Kite refusing to cancel an order that has already moved to COMPLETE.
+    The order store reflects the fill, so a status re-check after the failed cancel
+    must surface it instead of letting the executor send a duplicate market sell.
+    """
+
+    def cancel_order(self, order_id: str, variety: str = "regular"):
+        snapshot = self.orders.get(order_id)
+        if snapshot is not None and snapshot.order_type == "SL-M":
+            self.cancelled_order_ids.append(order_id)
+            self.complete_order(order_id, average_price=snapshot.trigger_price or snapshot.price)
+            raise RuntimeError("Kite cancel rejected: order is already complete")
+        return super().cancel_order(order_id, variety)
+
+
 def _trade_rows(tmp_path: Path) -> list[dict[str, str]]:
     path = tmp_path / "2026-06-15" / "trade_audit_2026-06-15.csv"
     with path.open() as handle:
@@ -540,6 +557,27 @@ class TestLiveSignalExecutor:
         assert exit_result.reason == "STOP_LOSS"
         assert entry_result.trade.exit_price == pytest.approx(145.0)
         # The resting fill was reused — no duplicate emergency market sell was sent.
+        assert not any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
+        failures = _failure_rows(tmp_path)
+        assert any("possible double sell" in row["reason"] for row in failures)
+
+    def test_exit_fill_when_cancel_raises_is_not_double_sold(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=StopCancelRaisesAfterFillClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+
+        # Stop SL-M stays TRIGGER PENDING; price hits the stop and the resting order
+        # fills at the broker, so the cancel attempt is rejected (raises). The executor
+        # must re-check, recognise the fill, and NOT send a second market sell.
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=145.0, best_bid=145.0, timestamp=_ts()))
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.5)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "STOP_LOSS"
+        assert entry_result.trade.exit_price == pytest.approx(145.0)
+        assert executor.active_trade is None
+        # No duplicate emergency market sell despite the cancel raising.
         assert not any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
         failures = _failure_rows(tmp_path)
         assert any("possible double sell" in row["reason"] for row in failures)

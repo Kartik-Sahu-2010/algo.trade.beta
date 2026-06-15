@@ -564,6 +564,12 @@ class LiveSignalExecutor:
             self.order_client.cancel_order(order_id, self.live_config.order_variety)
         except Exception as exc:
             logger.error("Failed to cancel {} order {}: {}", role, order_id, exc)
+            # A cancel that throws is the strongest signal the order already filled
+            # (Kite rejects cancelling a COMPLETE order). Re-check before giving up so
+            # the caller reuses that fill instead of sending a duplicate market sell.
+            recheck = self._get_order_snapshot(order_id, f"{role} order re-check after cancel raised")
+            if recheck is not None and recheck.is_success:
+                return self._report_fill_during_cancel(role, recheck)
             self.audit.log_failure(
                 {
                     "event_time": self._now(),
@@ -580,24 +586,28 @@ class LiveSignalExecutor:
             return None
         verified = self._get_order_snapshot(order_id, f"{role} order re-check after cancel failed")
         if verified is not None and verified.is_success:
-            logger.error("{} order {} filled during cancel — possible double sell", role, order_id)
-            self.audit.log_failure(
-                {
-                    "event_time": self._now(),
-                    "session_id": self.session_id,
-                    "mode": self.strategy_config.mode.value,
-                    "component": "ORDER_MANAGER",
-                    "severity": "CRITICAL",
-                    "reason": f"{role} order filled while being cancelled — possible double sell / net short",
-                    "exception_type": "",
-                    "message": f"order_id={order_id} status={verified.status} avg_price={verified.average_price}",
-                    "recovery_action": "Check Kite positions now and flatten any unintended short position",
-                }
-            )
-            return verified
+            return self._report_fill_during_cancel(role, verified)
         snapshot = verified or OrderSnapshot(order_id=order_id, status="CANCELLED")
         self.audit.log_order(self._order_row(role, snapshot, f"{role} order cancelled", context=context))
         return verified
+
+    def _report_fill_during_cancel(self, role: str, order: OrderSnapshot) -> OrderSnapshot:
+        """Surface a protective order that filled while being cancelled (possible double sell)."""
+        logger.error("{} order {} filled during cancel — possible double sell", role, order.order_id)
+        self.audit.log_failure(
+            {
+                "event_time": self._now(),
+                "session_id": self.session_id,
+                "mode": self.strategy_config.mode.value,
+                "component": "ORDER_MANAGER",
+                "severity": "CRITICAL",
+                "reason": f"{role} order filled while being cancelled — possible double sell / net short",
+                "exception_type": "",
+                "message": f"order_id={order.order_id} status={order.status} avg_price={order.average_price}",
+                "recovery_action": "Check Kite positions now and flatten any unintended short position",
+            }
+        )
+        return order
 
     def _entry_cap(self, signal: Signal) -> float:
         """Maximum acceptable buy price for a live entry.
