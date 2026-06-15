@@ -37,9 +37,9 @@ def render() -> None:
         return
 
     if st.session_state.get("bt_result_mode") == "BOTH":
-        render_dual_option_results(st.session_state["bt_result"], st.session_state["bt_params"])
+        render_dual_option_results(st.session_state["bt_result"], st.session_state["bt_params"], values)
     else:
-        render_results(st.session_state["bt_result"], st.session_state["bt_params"])
+        render_results(st.session_state["bt_result"], st.session_state["bt_params"], values)
 
 
 def _execute_backtest(values: BacktestFormValues) -> None:

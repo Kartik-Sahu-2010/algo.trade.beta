@@ -76,6 +76,7 @@ class BacktestEngine:
 
         # Pre-compute all indicators up-front (no future leakage — EMA uses only past data)
         df = self._prepare_dataframe(raw_df)
+        slow_ema_col = f"ema{self.cfg.slow_ema_length}"
 
         signal_rows = []
 
@@ -101,6 +102,7 @@ class BacktestEngine:
                     candle_low=float(row["low"]),
                     candle_close=float(row["close"]),
                     candle_timestamp=ts,
+                    candle_slow_ema=float(row[slow_ema_col]) if slow_ema_col in row else None,
                     is_force_exit=is_force_exit,
                 )
                 if closed:
@@ -237,6 +239,8 @@ class BacktestEngine:
                     "duration_min": t.duration_minutes,
                     "risk": t.risk,
                     "r_multiple": t.r_multiple,
+                    "exit_policy": t.metadata.get("exit_policy"),
+                    "stop_loss_is_risk_reference": t.metadata.get("stop_loss_is_risk_reference", False),
                 }
             )
         return pd.DataFrame(rows)

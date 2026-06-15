@@ -4,7 +4,7 @@ Never places real orders.
 
 Fill rules (match Pine Script process_orders_on_close=true):
   Entry : filled at close of the signal candle
-  Stop  : next candle where low ≤ stop_loss  → fill at stop_loss
+    Stop  : next candle where low ≤ stop_loss  → fill at stop_loss unless strategy disables stop exits
   Target: next candle where high ≥ target    → fill at target
   Force : close of the candle at/after force_exit_time
   Same-candle conflict: governed by FillPolicy (default CONSERVATIVE = stop first)
@@ -19,6 +19,8 @@ from src.core.enums import ExitReason, FillPolicy, TradeStatus
 from src.core.models import Signal, Trade
 
 logger = get_logger(__name__)
+
+TARGET_OR_SLOW_EMA_CLOSE_EXIT = "TARGET_OR_SLOW_EMA_CLOSE"
 
 
 class BacktestBroker(Broker):
@@ -48,6 +50,7 @@ class BacktestBroker(Broker):
             stop_loss=signal.stop_loss,
             target=signal.target,
             status=TradeStatus.OPEN,
+            metadata=dict(signal.metadata),
         )
         self._trades.append(trade)
         logger.info(
@@ -93,6 +96,7 @@ class BacktestBroker(Broker):
         candle_low: float,
         candle_close: float,
         candle_timestamp,
+        candle_slow_ema: Optional[float] = None,
         is_force_exit: bool = False,
     ) -> bool:
         """
@@ -106,10 +110,20 @@ class BacktestBroker(Broker):
 
         sl_hit = candle_low <= trade.stop_loss
         tgt_hit = candle_high >= trade.target
+        exit_policy = trade.metadata.get("exit_policy")
 
         if is_force_exit:
             self.exit_order(trade, candle_close, ExitReason.FORCE_EXIT)
             return True
+
+        if exit_policy == TARGET_OR_SLOW_EMA_CLOSE_EXIT:
+            if tgt_hit:
+                self.exit_order(trade, trade.target, ExitReason.TARGET)
+                return True
+            if candle_slow_ema is not None and candle_close < candle_slow_ema:
+                self.exit_order(trade, candle_close, ExitReason.TREND_INVALID)
+                return True
+            return False
 
         if sl_hit and tgt_hit:
             # Same-candle conflict: apply fill policy

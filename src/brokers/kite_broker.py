@@ -117,6 +117,7 @@ class KiteBroker(Broker):
             stop_loss=signal.stop_loss,
             target=signal.target,
             status=TradeStatus.OPEN,
+            metadata=dict(signal.metadata),
         )
         self._trades.append(trade)
         return trade

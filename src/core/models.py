@@ -81,6 +81,7 @@ class Trade:
     pnl_percent: float = 0.0
     exit_reason: Optional[ExitReason] = None
     status: TradeStatus = TradeStatus.OPEN
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_open(self) -> bool:

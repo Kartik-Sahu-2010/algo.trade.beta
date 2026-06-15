@@ -115,6 +115,21 @@ def resolve_nfo_token(underlying: str, expiry: date, strike: float, opt_type: st
     return int(matches.iloc[0]["instrument_token"])
 
 
+def resolve_nfo_tradingsymbol(underlying: str, expiry: date, strike: float, opt_type: str) -> str | None:
+    df = fetch_nfo_instruments(underlying)
+    if df is None or df.empty:
+        return None
+    mask = (
+        (df["instrument_type"] == opt_type)
+        & (df["strike"] == float(strike))
+        & (df["expiry_date"] == expiry)
+    )
+    matches = df[mask]
+    if matches.empty:
+        return None
+    return str(matches.iloc[0]["tradingsymbol"])
+
+
 def load_from_kite(
     symbol: str,
     exchange: str,

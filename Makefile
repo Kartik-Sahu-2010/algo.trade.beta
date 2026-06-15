@@ -24,6 +24,15 @@ app:
 backtest:
 	$(PYTHON) scripts/run_backtest.py $(ARGS)
 
+live-mock:
+	$(PYTHON) scripts/run_live_mock.py $(ARGS)
+
+live-session:
+	$(PYTHON) scripts/run_live_session.py $(ARGS)
+
+live-stop:
+	$(PYTHON) scripts/stop_live_session.py $(ARGS)
+
 # ── Data ──────────────────────────────────────────────────────────────────────
 
 download:
@@ -56,6 +65,9 @@ help:
 	@echo "  make install     — create venv and install dependencies"
 	@echo "  make app         — start Streamlit dashboard"
 	@echo "  make backtest    — run CLI backtest  (ARGS='--csv data/file.csv')"
+	@echo "  make live-mock   — run fake live flow (ARGS='--scenario target')"
+	@echo "  make live-session — run Kite WebSocket worker (ARGS='--config data/live_sessions/.../config.json --session-id ... --status-path ... --tick-log-path ...')"
+	@echo "  make live-stop   — stop tracked live worker/caffeinate process (ARGS='--force' optional)"
 	@echo "  make download    — download Kite data (ARGS='--symbol NIFTY')"
 	@echo "  make test        — run pytest"
 	@echo "  make test-cov    — run pytest with coverage"
@@ -63,4 +75,4 @@ help:
 	@echo "  make clean       — remove cache files"
 	@echo ""
 
-.PHONY: venv install app backtest download test test-cov logs clean help
+.PHONY: venv install app backtest live-mock live-session live-stop download test test-cov logs clean help

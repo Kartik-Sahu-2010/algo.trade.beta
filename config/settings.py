@@ -86,6 +86,29 @@ class StrategyConfig(BaseSettings):
         return v
 
 
+class LiveExecutionConfig(BaseSettings):
+    """Paper/live execution controls that must be frozen at session start."""
+    model_config = SettingsConfigDict(env_prefix="LIVE_", env_file=".env", extra="ignore")
+
+    entry_bandwidth_points: float = Field(default=1.5, ge=0)
+    entry_wait_timeout_seconds: float = Field(default=10.0, ge=0)
+    price_check_interval_ms: int = Field(default=100, ge=10, le=1000)
+    order_checks_per_second: float = Field(default=2.0, gt=0, le=20)
+    entry_order_timeout_seconds: float = Field(default=5.0, gt=0)
+    exit_timeout_seconds: float = Field(default=3.0, gt=0)
+    exit_retry_delay_seconds: float = Field(default=0.25, ge=0.05, le=2.0)
+    tick_buffer_points: float = Field(default=0.0, ge=0)
+    max_tick_age_seconds: float = Field(default=2.0, gt=0)
+    audit_log_dir: str = Field(default="logs/live")
+    order_variety: str = Field(default="regular")
+    order_product: str = Field(default="MIS")
+    order_validity: str = Field(default="DAY")
+    place_target_order: bool = Field(default=True)
+    place_protective_stop: bool = Field(default=True)
+    use_stop_market: bool = Field(default=True)
+
+
 # Singleton instances — import from here in all modules
 kite_settings = KiteSettings()
 app_settings = AppSettings()
+live_execution_settings = LiveExecutionConfig()

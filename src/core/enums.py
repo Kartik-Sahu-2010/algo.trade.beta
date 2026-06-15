@@ -54,11 +54,13 @@ class OrderType(str, Enum):
     MARKET = "MARKET"
     LIMIT = "LIMIT"
     SL = "SL"
-    SL_M = "SL_M"
+    SL_M = "SL-M"
 
 
 class OrderStatus(str, Enum):
     PENDING = "PENDING"
+    OPEN = "OPEN"
+    TRIGGER_PENDING = "TRIGGER PENDING"
     COMPLETE = "COMPLETE"
     REJECTED = "REJECTED"
     CANCELLED = "CANCELLED"

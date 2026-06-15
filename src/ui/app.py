@@ -4,6 +4,7 @@ Run with: streamlit run src/ui/app.py
 """
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 from pathlib import Path
@@ -572,4 +573,5 @@ st.html(
 # Page content
 # ─────────────────────────────────────────────────────────────────────────────
 _page_map = {slug: mod for slug, _, _, mod in _NAV}
-_page_map[st.session_state.page].render()
+active_page = importlib.reload(_page_map[st.session_state.page])
+active_page.render()

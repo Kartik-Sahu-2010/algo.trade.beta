@@ -7,6 +7,8 @@ import pandas as pd
 import streamlit as st
 
 from src.core.models import BacktestResult
+from src.ui.backtest.models import BacktestFormValues
+from src.ui.backtest.strategy_insights import render_strategy_insight_tab
 from src.ui.components.charts import (
     build_candlestick_chart,
     build_daily_pnl_chart,
@@ -61,11 +63,12 @@ def render_empty_state() -> None:
         )
 
 
-def render_results(result, params: dict[str, object]) -> None:
+def render_results(result, params: dict[str, object], values: BacktestFormValues | None = None) -> None:
     _render_result_header(params)
-    tab_overview, tab_analytics, tab_chart, tab_trades = st.tabs([
-        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades"
+    tabs = st.tabs([
+        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades", "\uf002  Strategy Insight"
     ])
+    tab_overview, tab_analytics, tab_chart, tab_trades, tab_insight = tabs
 
     with tab_overview:
         _render_overview(result)
@@ -79,10 +82,17 @@ def render_results(result, params: dict[str, object]) -> None:
     with tab_trades:
         _render_trades(result, params, "single")
 
+    with tab_insight:
+        if values is None:
+            st.info("Strategy Insight is available after rendering the Backtest page controls.")
+        else:
+            render_strategy_insight_tab(values)
+
 
 def render_dual_option_results(
     results: dict[str, object],
     params_by_leg: dict[str, dict[str, object]],
+    values: BacktestFormValues | None = None,
 ) -> None:
     first_params = params_by_leg.get("CE") or params_by_leg.get("PE") or {}
     strategy_name = first_params.get("strategy_name", "Strategy")
@@ -92,9 +102,10 @@ def render_dual_option_results(
     combined_result = _combine_option_results(results)
     _render_result_header(combined_params)
 
-    tab_overview, tab_analytics, tab_chart, tab_trades = st.tabs([
-        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades"
+    tabs = st.tabs([
+        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades", "\uf002  Strategy Insight"
     ])
+    tab_overview, tab_analytics, tab_chart, tab_trades, tab_insight = tabs
 
     with tab_overview:
         _render_overview(combined_result)
@@ -112,6 +123,12 @@ def render_dual_option_results(
 
     with tab_trades:
         _render_trades(combined_result, combined_params, "both_combined")
+
+    with tab_insight:
+        if values is None:
+            st.info("Strategy Insight is available after rendering the Backtest page controls.")
+        else:
+            render_strategy_insight_tab(values)
 
 
 def _combine_option_results(results: dict[str, object]) -> BacktestResult:

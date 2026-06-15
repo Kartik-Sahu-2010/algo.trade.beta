@@ -2,7 +2,7 @@
 SQLite persistence layer.
 
 Two purposes:
-  1. Backtest form state — so sidebar values survive page navigation.
+    1. Backtest and Live Monitor form state — so sidebar values survive page navigation.
   2. Trade journal entries — structured trading notes with analysis fields.
 
 Database is stored at data/algo_trade.db relative to the project root.

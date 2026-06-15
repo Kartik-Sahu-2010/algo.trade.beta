@@ -1,22 +1,26 @@
 [theme]
 base="light"
-primaryColor="#FF0000"
-font="sans serif"
-
-[theme.light]
-primaryColor="#FF0000"
+primaryColor="#ff4b4b"
 backgroundColor="#FFFFFF"
 secondaryBackgroundColor="#F0F2F6"
 textColor="#262730"
 font="sans serif"
 
+[theme.light]
+primaryColor="#ff4b4b"
+backgroundColor="#FFFFFF"
+secondaryBackgroundColor="#F0F2F6"
+textColor="#262730"
+
 [theme.dark]
-primaryColor="#FF4B4B"
+primaryColor="#ff4b4b"
 backgroundColor="#0E1117"
 secondaryBackgroundColor="#262730"
 textColor="#FAFAFA"
-font="sans serif"
 
 [client]
 showErrorDetails=true
-toolbarMode="developer"
+toolbarMode="auto"
+
+[browser]
+gatherUsageStats=false

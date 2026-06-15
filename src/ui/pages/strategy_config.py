@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import html
+import importlib
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
@@ -12,17 +14,31 @@ import streamlit as st
 from config.settings import StrategyConfig
 from src.core.enums import TradingMode
 from src.data import persistence as _db
-from src.strategies.registry import (
-    DEFAULT_STRATEGY_KEY,
-    StrategyDefinition,
-    StrategyDetails,
-    list_strategy_definitions,
-)
+from src.strategies import registry as strategy_registry
+
+_REGISTRY_API = ("discover_strategy_candidates", "register_discovered_strategy", "unregister_strategy")
+if not all(hasattr(strategy_registry, name) for name in _REGISTRY_API):
+    strategy_registry = importlib.reload(strategy_registry)
+
+if TYPE_CHECKING:
+    from src.strategies.registry import StrategyCandidate, StrategyDefinition, StrategyDetails
 
 
 def render() -> None:
     st.title("Strategy Configuration")
     st.caption("Review registered strategies and the parameters currently used by backtests.")
+
+    tab_details, tab_manager = st.tabs(["\uf1de  Strategy Details", "\uf085  Strategy Manager"])
+
+    with tab_details:
+        _render_strategy_details()
+
+    with tab_manager:
+        _render_strategy_manager()
+
+
+def _render_strategy_details() -> None:
+    _section_title("Strategy Details", "fa-sliders")
 
     definition = _selected_definition()
     config = StrategyConfig(strategy_key=definition.key)
@@ -55,7 +71,7 @@ def render() -> None:
 
 
 def _selected_definition() -> StrategyDefinition:
-    definitions = list_strategy_definitions()
+    definitions = strategy_registry.list_strategy_definitions()
     if not definitions:
         st.error("No strategies are registered.")
         st.stop()
@@ -72,6 +88,128 @@ def _selected_definition() -> StrategyDefinition:
     return definition_by_key[key]
 
 
+def _render_strategy_manager() -> None:
+    _section_title("Strategy Manager", "fa-plug-circle-plus")
+    refresh_col, note_col = st.columns([1, 3])
+    with refresh_col:
+        refresh = st.button(
+            "\uf2f1  Refresh List",
+            key="strategy_manager_refresh",
+            type="primary",
+            width="stretch",
+        )
+    with note_col:
+        st.caption("Scans `src/strategies` and reloads strategy modules when refreshed.")
+
+    candidates = strategy_registry.discover_strategy_candidates(reload_modules=refresh)
+    if refresh:
+        st.success("Strategy list refreshed from src/strategies.")
+
+    registered = strategy_registry.list_strategy_definitions()
+    registered_keys = {definition.key for definition in registered}
+    _metric_grid(
+        [
+            ("Registered", str(len(registered_keys)), "Active in Backtest dropdown", "#28a745"),
+            ("Discovered", str(len(candidates)), "Classes found on disk", "#0d6efd"),
+            ("Available", str(sum(1 for item in candidates if not item.is_registered)), "Can register now", "#fd7e14"),
+        ]
+    )
+
+    if candidates:
+        st.dataframe(
+            _candidate_table(candidates),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Status": st.column_config.TextColumn(width="small"),
+                "Key": st.column_config.TextColumn(width="medium"),
+                "Strategy": st.column_config.TextColumn(width="medium"),
+                "Class": st.column_config.TextColumn(width="medium"),
+                "Module": st.column_config.TextColumn(width="large"),
+            },
+        )
+    else:
+        st.warning("No strategy classes were discovered in src/strategies.")
+
+    for candidate in candidates:
+        _render_candidate_action(candidate, registered_keys)
+
+
+def _candidate_table(candidates: list[StrategyCandidate]):
+    import pandas as pd
+
+    return pd.DataFrame(
+        [
+            {
+                "Status": "Registered" if candidate.is_registered else "Available",
+                "Key": candidate.registered_key or candidate.key,
+                "Strategy": candidate.name,
+                "Class": candidate.class_name,
+                "Module": candidate.module,
+            }
+            for candidate in candidates
+        ]
+    )
+
+
+def _render_candidate_action(candidate: StrategyCandidate, registered_keys: set[str]) -> None:
+    status = "Registered" if candidate.is_registered else "Available"
+    key = candidate.registered_key or candidate.key
+    with st.container(border=True):
+        name_col, status_col, module_col, action_col = st.columns([2.2, 1.1, 3.0, 1.7])
+        with name_col:
+            st.markdown(f"**{candidate.name}**")
+            st.caption(key)
+        with status_col:
+            st.markdown(f"**{status}**")
+            st.caption(candidate.class_name)
+        with module_col:
+            st.markdown("**Class path**")
+            st.caption(candidate.class_path)
+        with action_col:
+            if candidate.is_registered:
+                disabled = key == strategy_registry.DEFAULT_STRATEGY_KEY or len(registered_keys) <= 1
+                if st.button(
+                    "\uf2ed  Unregister",
+                    key=f"unregister_{key}",
+                    disabled=disabled,
+                    width="stretch",
+                ):
+                    _unregister_from_ui(key)
+            elif st.button("\uf067  Register", key=f"register_{candidate.key}", width="stretch"):
+                _register_from_ui(candidate.key)
+
+
+def _register_from_ui(key: str) -> None:
+    try:
+        definition = strategy_registry.register_discovered_strategy(key)
+    except Exception as exc:
+        st.error(f"Could not register strategy: {exc}")
+        return
+    st.session_state["bt_strategy_key"] = definition.key
+    st.success(f"Registered {definition.name}.")
+    st.rerun()
+
+
+def _unregister_from_ui(key: str) -> None:
+    try:
+        definition = strategy_registry.unregister_strategy(key)
+    except Exception as exc:
+        st.error(f"Could not unregister strategy: {exc}")
+        return
+    if st.session_state.get("bt_strategy_key") == key:
+        st.session_state["bt_strategy_key"] = _fallback_strategy_key()
+    st.success(f"Unregistered {definition.name}.")
+    st.rerun()
+
+
+def _fallback_strategy_key() -> str:
+    keys = [definition.key for definition in strategy_registry.list_strategy_definitions()]
+    if strategy_registry.DEFAULT_STRATEGY_KEY in keys:
+        return strategy_registry.DEFAULT_STRATEGY_KEY
+    return keys[0] if keys else strategy_registry.DEFAULT_STRATEGY_KEY
+
+
 def _saved_strategy_key(definition_by_key: dict[str, StrategyDefinition]) -> str:
     saved_key = st.session_state.get("bt_strategy_key")
     if not saved_key:
@@ -79,8 +217,8 @@ def _saved_strategy_key(definition_by_key: dict[str, StrategyDefinition]) -> str
         saved_key = _db.load_setting("bt_form", {}).get("strategy_key")
     if saved_key in definition_by_key:
         return str(saved_key)
-    if DEFAULT_STRATEGY_KEY in definition_by_key:
-        return DEFAULT_STRATEGY_KEY
+    if strategy_registry.DEFAULT_STRATEGY_KEY in definition_by_key:
+        return strategy_registry.DEFAULT_STRATEGY_KEY
     return next(iter(definition_by_key))
 
 
