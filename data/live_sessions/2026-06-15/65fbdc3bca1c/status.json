@@ -1,0 +1,38 @@
+{
+  "session_id": "65fbdc3bca1c",
+  "mode": "PAPER",
+  "status": "RUNNING",
+  "started_at": "2026-06-15T11:42:15.542998+05:30",
+  "updated_at": "2026-06-15T11:43:17.255779+05:30",
+  "pid": 78257,
+  "subscribed_tokens": [
+    12956418,
+    12956674
+  ],
+  "symbols": [
+    "NIFTY2661623900CE",
+    "NIFTY2661623900PE"
+  ],
+  "tick_count": 168,
+  "last_tick_at": "2026-06-15T11:43:16+05:30",
+  "candle_count": 296,
+  "last_candle_at": "2026-06-15T11:42:00+05:30",
+  "last_reconcile_at": "2026-06-15T11:43:16.760985+05:30",
+  "message": "Historical candles reconciled and strategy runner processed closed candles",
+  "config_path": "/Users/kartik/Documents/workspace/algo.trade/algo.trade.beta/data/live_sessions/2026-06-15/65fbdc3bca1c/config.json",
+  "candle_path": "/Users/kartik/Documents/workspace/algo.trade/algo.trade.beta/data/live_sessions/2026-06-15/65fbdc3bca1c/candles.csv",
+  "reconcile_interval_seconds": 60.0,
+  "candle_lookback_days": 0,
+  "candle_timeframe": "minute",
+  "last_strategy_event": "CANDLES_PROCESSED",
+  "last_strategy_symbol": "NIFTY2661623900PE",
+  "strategy_error_count": 0,
+  "last_processed_candle_at": "2026-06-15T11:42:00+05:30",
+  "first_candle_at": "2026-06-15T09:15:00+05:30",
+  "candle_source": "KITE_HISTORICAL_RECONCILE",
+  "last_execution_results": [],
+  "heartbeat_at": "2026-06-15T11:43:16.875261+05:30",
+  "processed_candles": 1,
+  "last_socket_candle_at": "2026-06-15T11:42:00+05:30",
+  "last_socket_candle_batch_from": "2026-06-15T11:42:00+05:30"
+}
