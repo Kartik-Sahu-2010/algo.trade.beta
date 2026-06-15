@@ -3,7 +3,7 @@
   "mode": "PAPER",
   "status": "RUNNING",
   "started_at": "2026-06-15T11:04:32.355203+05:30",
-  "updated_at": "2026-06-15T11:13:10.233091+05:30",
+  "updated_at": "2026-06-15T11:27:40.481250+05:30",
   "pid": 70678,
   "subscribed_tokens": [
     12956418,
@@ -13,11 +13,11 @@
     "NIFTY2661623900CE",
     "NIFTY2661623900PE"
   ],
-  "tick_count": 1434,
-  "last_tick_at": "2026-06-15T11:13:09+05:30",
-  "candle_count": 236,
-  "last_candle_at": "2026-06-15T11:12:00+05:30",
-  "last_reconcile_at": "2026-06-15T11:12:35.972042+05:30",
+  "tick_count": 3917,
+  "last_tick_at": "2026-06-15T11:27:39+05:30",
+  "candle_count": 264,
+  "last_candle_at": "2026-06-15T11:26:00+05:30",
+  "last_reconcile_at": "2026-06-15T11:26:41.160309+05:30",
   "message": "WebSocket closed candle written and strategy runner processed snapshot",
   "config_path": "/Users/kartik/Documents/workspace/algo.trade/algo.trade.beta/data/live_sessions/2026-06-15/8ac81329365f/config.json",
   "candle_path": "/Users/kartik/Documents/workspace/algo.trade/algo.trade.beta/data/live_sessions/2026-06-15/8ac81329365f/candles.csv",
@@ -27,12 +27,12 @@
   "last_strategy_event": "CANDLES_PROCESSED",
   "last_strategy_symbol": "NIFTY2661623900PE",
   "strategy_error_count": 0,
-  "last_processed_candle_at": "2026-06-15T11:12:00+05:30",
+  "last_processed_candle_at": "2026-06-15T11:26:00+05:30",
   "first_candle_at": "2026-06-15T09:15:00+05:30",
   "candle_source": "WEBSOCKET_TICKS",
   "last_execution_results": [],
-  "heartbeat_at": "2026-06-15T11:13:10.233072+05:30",
+  "heartbeat_at": "2026-06-15T11:27:40.481231+05:30",
   "processed_candles": 1,
-  "last_socket_candle_at": "2026-06-15T11:12:00+05:30",
-  "last_socket_candle_batch_from": "2026-06-15T11:12:00+05:30"
+  "last_socket_candle_at": "2026-06-15T11:26:00+05:30",
+  "last_socket_candle_batch_from": "2026-06-15T11:26:00+05:30"
 }

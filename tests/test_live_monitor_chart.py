@@ -3,6 +3,7 @@ from __future__ import annotations
 import pandas as pd
 
 from src.ui.pages.live_monitor import (
+    _chart_refresh_due_slot,
     _chart_refresh_boundary_seconds,
     _current_chart_refresh_slot,
     _filter_recent_chart_candles,
@@ -63,6 +64,17 @@ def test_current_chart_refresh_slot_uses_latest_boundary():
     assert _current_chart_refresh_slot(30, pd.Timestamp("2026-06-15T10:41:05+05:30")) == "2026-06-15T10:40:59"
     assert _current_chart_refresh_slot(30, pd.Timestamp("2026-06-15T10:41:30+05:30")) == "2026-06-15T10:41:30"
     assert _current_chart_refresh_slot(30, pd.Timestamp("2026-06-15T10:41:59+05:30")) == "2026-06-15T10:41:59"
+
+
+def test_chart_refresh_due_slot_includes_minute_close_fallback():
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:41:29+05:30")) is None
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:41:30+05:30")) == "2026-06-15T10:41:30"
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:41:34+05:30")) == "2026-06-15T10:41:30"
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:41:36+05:30")) is None
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:41:59+05:30")) == "2026-06-15T10:41:59"
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:42:00+05:30")) == "2026-06-15T10:42:00"
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:42:05+05:30")) == "2026-06-15T10:42:00"
+    assert _chart_refresh_due_slot(30, pd.Timestamp("2026-06-15T10:42:06+05:30")) is None
 
 
 def test_live_trade_audit_maps_entry_stop_target_for_chart_markers():

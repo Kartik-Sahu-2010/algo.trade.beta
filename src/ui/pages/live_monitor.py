@@ -909,6 +909,27 @@ def _current_chart_refresh_slot(refresh_seconds: int, now: pd.Timestamp | None =
     return f"{slot_minute.strftime('%Y-%m-%dT%H:%M')}:{slot_second:02d}"
 
 
+def _chart_refresh_due_slot(refresh_seconds: int, now: pd.Timestamp | None = None) -> str | None:
+    current_time = now or pd.Timestamp.now(tz="Asia/Kolkata")
+    if current_time.tzinfo is None:
+        current_time = current_time.tz_localize("Asia/Kolkata")
+    else:
+        current_time = current_time.tz_convert("Asia/Kolkata")
+    second = current_time.second
+    boundaries = _chart_refresh_boundary_seconds(refresh_seconds)
+    grace_seconds = 5
+    for boundary in boundaries:
+        if boundary == 59:
+            continue
+        if boundary <= second <= min(58, boundary + grace_seconds):
+            return f"{current_time.strftime('%Y-%m-%dT%H:%M')}:{boundary:02d}"
+    if 59 in boundaries and second == 59:
+        return f"{current_time.strftime('%Y-%m-%dT%H:%M')}:59"
+    if 59 in boundaries and second <= grace_seconds:
+        return f"{current_time.strftime('%Y-%m-%dT%H:%M')}:00"
+    return None
+
+
 def _seconds_until_next_chart_refresh(refresh_seconds: int, now: pd.Timestamp | None = None) -> tuple[int, int]:
     current_time = now or pd.Timestamp.now(tz="Asia/Kolkata")
     if current_time.tzinfo is None:
@@ -916,6 +937,8 @@ def _seconds_until_next_chart_refresh(refresh_seconds: int, now: pd.Timestamp | 
     else:
         current_time = current_time.tz_convert("Asia/Kolkata")
     boundaries = _chart_refresh_boundary_seconds(refresh_seconds)
+    if 59 in boundaries and current_time.second >= 59:
+        return 60 - current_time.second, 0
     for boundary in boundaries:
         if current_time.second < boundary:
             return boundary - current_time.second, boundary
@@ -1570,11 +1593,12 @@ def _render_live_candle_chart_content(values: LiveMonitorFormValues, reload_snap
 @st.fragment(run_every="1s")
 def _render_live_candle_chart_fragment(values: LiveMonitorFormValues) -> None:
     refresh_seconds = int(values.chart.refresh_seconds)
-    current_slot = _current_chart_refresh_slot(refresh_seconds)
+    due_slot = _chart_refresh_due_slot(refresh_seconds)
     last_slot = st.session_state.get("_live_chart_last_refresh_slot")
-    reload_snapshot = current_slot != last_slot
-    if reload_snapshot:
-        st.session_state["_live_chart_last_refresh_slot"] = current_slot
+    cache_missing = not isinstance(st.session_state.get("_live_chart_snapshot"), dict)
+    reload_snapshot = cache_missing or (due_slot is not None and due_slot != last_slot)
+    if due_slot is not None and reload_snapshot:
+        st.session_state["_live_chart_last_refresh_slot"] = due_slot
     _render_live_candle_chart_content(values, reload_snapshot=reload_snapshot)
     remaining_seconds, next_boundary = _seconds_until_next_chart_refresh(refresh_seconds)
     st.caption(f"Next chart data refresh at :{next_boundary:02d} IST, in {remaining_seconds}s.")
