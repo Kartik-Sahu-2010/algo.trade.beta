@@ -112,6 +112,7 @@ class LiveExecutionConfig(BaseSettings):
     order_variety: str = Field(default="regular")
     order_product: str = Field(default="MIS")
     order_validity: str = Field(default="DAY")
+    market_protection_percent: float = Field(default=2.0, ge=0, le=100)
     place_target_order: bool = Field(default=True)
     place_protective_stop: bool = Field(default=True)
     use_stop_market: bool = Field(default=True)

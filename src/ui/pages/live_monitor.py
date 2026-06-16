@@ -1216,14 +1216,14 @@ def _render_launch_controls(values: LiveMonitorFormValues, kite_connected: bool,
     help_text = "; ".join(disabled_reasons) if disabled_reasons else "Starts a separate KiteTicker worker process."
 
     col_start, col_stop = st.columns(2)
-    if col_start.button(start_label, disabled=start_disabled, use_container_width=True, help=help_text):
+    if col_start.button(start_label, disabled=start_disabled, width="stretch", help=help_text):
         try:
             _start_worker(values)
             st.success("Worker launch requested.")
             st.rerun()
         except Exception as exc:
             st.error(f"Could not start worker: {exc}")
-    if col_stop.button("Stop Worker", disabled=stop_disabled, use_container_width=True, help="Stops the tracked worker process") and state:
+    if col_stop.button("Stop Worker", disabled=stop_disabled, width="stretch", help="Stops the tracked worker process") and state:
         _stop_worker(state)
         st.warning("Stop requested for worker.")
         st.rerun()
@@ -1347,7 +1347,7 @@ def _render_mock_runner(values: LiveMonitorFormValues) -> None:
     if values.common.asset_type == "Option" and values.common.opt_type == "BOTH":
         st.info("Real Paper/Live design should subscribe to both CE and PE when BOTH is selected. This fake runner is single-synthetic-contract only, so use CE and PE mock runs separately for side-specific dry runs.")
 
-    if st.button("\uf04b Run Fake Live Scenario", type="primary", use_container_width=True):
+    if st.button("\uf04b Run Fake Live Scenario", type="primary", width="stretch"):
         with st.spinner("Running fake live execution..."):
             st.session_state["_live_mock_result"] = _run_live_mock(values, scenario, audit_dir)
 

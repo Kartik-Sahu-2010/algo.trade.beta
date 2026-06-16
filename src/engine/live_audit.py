@@ -33,7 +33,7 @@ ORDER_COLUMNS = [
     "strategy_entry", "entry_bandwidth", "entry_cap", "live_buy_price", "actual_entry_price",
     "stop_loss", "target_price", "ltp",
     "entry_order_id", "target_order_id", "stop_order_id", "exit_order_id", "exit_reason", "pnl",
-    "order_type", "limit_price", "trigger_price", "quantity", "filled_quantity",
+    "order_type", "limit_price", "trigger_price", "market_protection", "quantity", "filled_quantity",
     "pending_quantity", "average_price", "status_message", "reason", "failure_reason",
 ]
 

@@ -497,6 +497,7 @@ class LiveSignalExecutor:
             product=self.live_config.order_product,
             variety=self.live_config.order_variety,
             validity=self.live_config.order_validity,
+            market_protection=self.live_config.market_protection_percent,
             tag=self._tag("FEX"),
         )
         context = self._trade_order_context(trade, token, tick)
@@ -671,6 +672,7 @@ class LiveSignalExecutor:
             validity=self.live_config.order_validity,
             price=trade.stop_loss if order_type == "SL" else None,
             trigger_price=trade.stop_loss,
+            market_protection=self.live_config.market_protection_percent if order_type == "SL-M" else None,
             tag=self._tag("STP"),
         )
         return self._place_order_with_audit("STOP", request, "Protective stop order placed", self._trade_order_context(trade, instrument_token))
@@ -710,6 +712,7 @@ class LiveSignalExecutor:
             product=self.live_config.order_product,
             variety=self.live_config.order_variety,
             validity=self.live_config.order_validity,
+            market_protection=self.live_config.market_protection_percent,
             tag=self._tag("EXT"),
         )
         emergency = self._place_order_with_audit(reason.value, request, "Emergency market exit placed", context)
@@ -729,6 +732,7 @@ class LiveSignalExecutor:
                 pending_quantity=resolved.pending_quantity,
                 price=resolved.price,
                 trigger_price=resolved.trigger_price,
+                market_protection=resolved.market_protection,
                 average_price=reference_price,
                 status_message=resolved.status_message,
                 raw=resolved.raw,
@@ -969,6 +973,7 @@ class LiveSignalExecutor:
             quantity=request.quantity,
             price=float(request.price or 0.0),
             trigger_price=float(request.trigger_price or 0.0),
+            market_protection=float(request.market_protection or 0.0),
             status_message=str(exc),
         )
 
@@ -1185,6 +1190,7 @@ class LiveSignalExecutor:
             "order_type": order.order_type,
             "limit_price": order.price,
             "trigger_price": order.trigger_price,
+            "market_protection": order.market_protection,
             "quantity": order.quantity,
             "filled_quantity": order.filled_quantity,
             "pending_quantity": order.pending_quantity,

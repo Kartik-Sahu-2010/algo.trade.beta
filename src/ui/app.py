@@ -28,6 +28,7 @@ from src.ui.pages import (
     live_sim,
     logs_diagnostics,
     strategy_config,
+    test_order,
     trade_journal,
 )
 from src.ui.strategy_registry_sync import apply_persisted_registry_state
@@ -633,6 +634,7 @@ _NAV = [
     ("strategy", "Strategy", "fa-sliders", strategy_config),
     ("journal", "Journal", "fa-book-open", trade_journal),
     ("live", "Live", "fa-desktop", live_monitor),
+    ("testorder", "Test Order", "fa-vial", test_order),
     ("livesim", "Live Sim", "fa-stopwatch-20", live_sim),
     ("kite", "Kite", "fa-key", kite_auth),
     ("logs", "Logs", "fa-file-lines", logs_diagnostics),

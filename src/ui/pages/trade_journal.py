@@ -389,7 +389,7 @@ def _tab_csv() -> None:
                               margin=dict(l=0,r=0,t=10,b=0),
                               paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
             fig.update_yaxes(gridcolor="rgba(128,128,128,0.1)")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
     with tab_d:
         ca2, cb2 = st.columns(2)
@@ -401,7 +401,7 @@ def _tab_csv() -> None:
                               color_discrete_sequence=["#28a745","#dc3545","#ffc107","#0d6efd"])
                 fig2.update_layout(margin=dict(l=0,r=0,t=10,b=0), height=260,
                                    paper_bgcolor="rgba(0,0,0,0)")
-                st.plotly_chart(fig2, use_container_width=True)
+                st.plotly_chart(fig2, width="stretch")
         if has_pnl and not pnl_vals.dropna().empty:
             with cb2:
                 import plotly.graph_objects as go
@@ -414,7 +414,7 @@ def _tab_csv() -> None:
                                    paper_bgcolor="rgba(0,0,0,0)",
                                    plot_bgcolor="rgba(0,0,0,0)",
                                    xaxis_title="PnL (₹)")
-                st.plotly_chart(fig3, use_container_width=True)
+                st.plotly_chart(fig3, width="stretch")
 
 
 # ── page entry ────────────────────────────────────────────────────────────────

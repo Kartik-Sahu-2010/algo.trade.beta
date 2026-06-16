@@ -459,6 +459,7 @@ def _live_execution_config(config: dict[str, Any]) -> LiveExecutionConfig:
         tick_buffer_points=float(execution.get("tick_buffer_points", 0.0)),
         max_tick_age_seconds=float(execution.get("max_tick_age_seconds", 2.0)),
         audit_log_dir=str(execution.get("audit_log_dir", "logs/live")),
+        market_protection_percent=float(execution.get("market_protection_percent", 2.0)),
         place_target_order=bool(execution.get("place_target_order", True)),
         place_protective_stop=bool(execution.get("place_protective_stop", True)),
         use_stop_market=bool(execution.get("use_stop_market", True)),

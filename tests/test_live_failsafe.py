@@ -910,10 +910,20 @@ def test_kite_place_order_builds_params():
 def test_kite_slm_order_type_mapping():
     kite = FakeKite()
     client = KiteOrderClient(kite=kite, mode=TradingMode.LIVE, enable_live_trading=True)
-    req = _buy_request(side=Side.SELL, order_type="SL-M", price=None, trigger_price=145.0)
+    req = _buy_request(side=Side.SELL, order_type="SL-M", price=None, trigger_price=145.0, market_protection=2.0)
     client.place_order(req)
     assert kite.placed[-1]["order_type"] == "SL-M"
     assert kite.placed[-1]["trigger_price"] == 145.0
+    assert kite.placed[-1]["market_protection"] == 2.0
+
+
+def test_kite_market_order_includes_market_protection():
+    kite = FakeKite()
+    client = KiteOrderClient(kite=kite, mode=TradingMode.LIVE, enable_live_trading=True)
+    req = _buy_request(side=Side.SELL, order_type="MARKET", price=None, market_protection=2.0)
+    client.place_order(req)
+    assert kite.placed[-1]["order_type"] == "MARKET"
+    assert kite.placed[-1]["market_protection"] == 2.0
 
 
 def test_kite_dry_run_does_not_call_broker():

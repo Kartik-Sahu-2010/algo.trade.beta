@@ -47,6 +47,7 @@ class FakeLiveOrderClient:
             pending_quantity=pending_quantity,
             price=float(request.price or 0.0),
             trigger_price=float(request.trigger_price or 0.0),
+            market_protection=float(request.market_protection or 0.0),
             average_price=average_price,
         )
         self.orders[order_id] = snapshot
@@ -64,6 +65,9 @@ class FakeLiveOrderClient:
 
     def get_positions(self) -> dict[str, list[dict[str, object]]]:
         return {"net": []}
+
+    def get_orders(self) -> list[dict[str, object]]:
+        return [snapshot.raw or {"order_id": snapshot.order_id, "status": snapshot.status} for snapshot in self.orders.values()]
 
     def complete_order(self, order_id: str, average_price: Optional[float] = None) -> OrderSnapshot:
         snapshot = self.orders[order_id]

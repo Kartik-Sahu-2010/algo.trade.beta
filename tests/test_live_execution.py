@@ -400,7 +400,8 @@ class TestLiveSignalExecutor:
         assert exit_result.status == "CLOSED"
         assert exit_result.trade is not None
         assert exit_result.trade.is_open is False
-        assert any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
+        emergency_request = next(request for request in order_client.requests if request.order_type == "MARKET" and request.side == Side.SELL)
+        assert emergency_request.market_protection == pytest.approx(2.0)
         assert str(entry_result.trade.metadata["stop_order_id"]) in order_client.cancelled_order_ids
 
     def test_failed_emergency_exit_keeps_trade_open_and_reports_pending(self, tmp_path):
@@ -502,6 +503,7 @@ class TestLiveSignalExecutor:
         assert entry_req.price == pytest.approx(154.00)
         assert target_req.price == pytest.approx(185.15)
         assert stop_req.trigger_price == pytest.approx(145.05)
+        assert stop_req.market_protection == pytest.approx(2.0)
         for value in (entry_req.price, target_req.price, stop_req.trigger_price):
             assert abs((value / 0.05) - round(value / 0.05)) < 1e-9
 
@@ -522,7 +524,8 @@ class TestLiveSignalExecutor:
         # Resting target and stop were cancelled before the market square-off.
         assert str(entry_result.trade.metadata["target_order_id"]) in order_client.cancelled_order_ids
         assert str(entry_result.trade.metadata["stop_order_id"]) in order_client.cancelled_order_ids
-        assert any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
+        force_exit_request = next(request for request in order_client.requests if request.order_type == "MARKET" and request.side == Side.SELL)
+        assert force_exit_request.market_protection == pytest.approx(2.0)
         rows = _trade_rows(tmp_path)
         assert rows[-1]["event_type"] == "FORCE_EXIT"
 

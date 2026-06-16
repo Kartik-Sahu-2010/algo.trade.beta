@@ -68,6 +68,7 @@ class OrderRequest:
     validity: str = "DAY"
     price: Optional[float] = None
     trigger_price: Optional[float] = None
+    market_protection: Optional[float] = None
     tag: Optional[str] = None
 
 
@@ -86,6 +87,7 @@ class OrderSnapshot:
     pending_quantity: int = 0
     price: float = 0.0
     trigger_price: float = 0.0
+    market_protection: float = 0.0
     average_price: float = 0.0
     status_message: str = ""
     raw: Mapping[str, Any] = field(default_factory=dict)
@@ -120,6 +122,7 @@ class OrderSnapshot:
             pending_quantity=int(raw.get("pending_quantity") or 0),
             price=float(raw.get("price") or 0.0),
             trigger_price=float(raw.get("trigger_price") or 0.0),
+            market_protection=float(raw.get("market_protection") or 0.0),
             average_price=float(raw.get("average_price") or 0.0),
             status_message=str(raw.get("status_message") or raw.get("status_message_raw") or ""),
             raw=dict(raw),

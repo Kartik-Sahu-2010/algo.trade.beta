@@ -29,6 +29,9 @@ class LiveOrderClient(Protocol):
     def get_positions(self) -> Any:
         """Return current broker positions for startup safety checks."""
 
+    def get_orders(self) -> list[Any]:
+        """Return the broker order book."""
+
 
 class KiteOrderClient:
     """Kite Connect implementation of the live order client."""
@@ -92,6 +95,7 @@ class KiteOrderClient:
                 average_price=float(request.price or request.trigger_price or 0.0),
                 price=float(request.price or 0.0),
                 trigger_price=float(request.trigger_price or 0.0),
+                market_protection=float(request.market_protection or 0.0),
                 status_message="dry_run=True; no real order sent",
             )
 
@@ -114,6 +118,7 @@ class KiteOrderClient:
             quantity=request.quantity,
             price=float(request.price or 0.0),
             trigger_price=float(request.trigger_price or 0.0),
+            market_protection=float(request.market_protection or 0.0),
         )
 
     def cancel_order(self, order_id: str, variety: str = "regular") -> OrderSnapshot:
@@ -144,6 +149,13 @@ class KiteOrderClient:
     def get_positions(self) -> Any:
         return self._kite.positions()
 
+    def get_orders(self) -> list[Any]:
+        try:
+            return list(self._kite.orders())
+        except Exception as exc:
+            logger.error("[KITE ORDER] order book lookup failed: {}", exc)
+            return []
+
     def _assert_order_allowed(self) -> None:
         if self.dry_run:
             return
@@ -165,6 +177,8 @@ class KiteOrderClient:
             params["price"] = request.price
         if request.trigger_price is not None:
             params["trigger_price"] = request.trigger_price
+        if request.market_protection is not None:
+            params["market_protection"] = request.market_protection
         if request.tag:
             params["tag"] = request.tag[:20]
         return params
