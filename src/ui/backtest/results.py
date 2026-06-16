@@ -8,6 +8,7 @@ import streamlit as st
 
 from src.core.models import BacktestResult
 from src.ui.backtest.models import BacktestFormValues
+from src.ui.backtest.quant_tests import render_quant_tests_tab
 from src.ui.backtest.strategy_insights import render_strategy_insight_tab
 from src.ui.components.charts import (
     build_candlestick_chart,
@@ -66,9 +67,10 @@ def render_empty_state() -> None:
 def render_results(result, params: dict[str, object], values: BacktestFormValues | None = None) -> None:
     _render_result_header(params)
     tabs = st.tabs([
-        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades", "\uf002  Strategy Insight"
+        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades",
+        "\uf0c3  Quant Tests", "\uf002  Strategy Insight"
     ])
-    tab_overview, tab_analytics, tab_chart, tab_trades, tab_insight = tabs
+    tab_overview, tab_analytics, tab_chart, tab_trades, tab_quant, tab_insight = tabs
 
     with tab_overview:
         _render_overview(result)
@@ -81,6 +83,9 @@ def render_results(result, params: dict[str, object], values: BacktestFormValues
 
     with tab_trades:
         _render_trades(result, params, "single")
+
+    with tab_quant:
+        render_quant_tests_tab(result, params, "single", values)
 
     with tab_insight:
         if values is None:
@@ -103,9 +108,10 @@ def render_dual_option_results(
     _render_result_header(combined_params)
 
     tabs = st.tabs([
-        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades", "\uf002  Strategy Insight"
+        "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades",
+        "\uf0c3  Quant Tests", "\uf002  Strategy Insight"
     ])
-    tab_overview, tab_analytics, tab_chart, tab_trades, tab_insight = tabs
+    tab_overview, tab_analytics, tab_chart, tab_trades, tab_quant, tab_insight = tabs
 
     with tab_overview:
         _render_overview(combined_result)
@@ -123,6 +129,9 @@ def render_dual_option_results(
 
     with tab_trades:
         _render_trades(combined_result, combined_params, "both_combined")
+
+    with tab_quant:
+        render_quant_tests_tab(combined_result, combined_params, "both_combined", values)
 
     with tab_insight:
         if values is None:

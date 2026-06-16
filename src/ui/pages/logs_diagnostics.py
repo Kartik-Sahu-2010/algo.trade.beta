@@ -6,14 +6,27 @@ from __future__ import annotations
 import os
 import platform
 import sys
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import streamlit as st
 
+from src.core.log_maintenance import collect_old_logs, purge_logs
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 _LOG_DIR  = Path("logs")
 _MAX_LINES = 500
+
+
+def _human_bytes(num: int) -> str:
+    value = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
 
 
 def _latest_log_file() -> Path | None:
@@ -61,6 +74,49 @@ def _lines_to_html(lines: list[str]) -> str:
             f"</div>"
         )
     return "\n".join(parts)
+
+
+def _render_log_maintenance() -> None:
+    st.markdown("##### Log Maintenance")
+    today = date.today()
+    targets = collect_old_logs(_REPO_ROOT, today)
+    total_bytes = sum(t.size_bytes for t in targets)
+
+    info_col, btn_col = st.columns([3, 1])
+    with info_col:
+        if targets:
+            st.caption(
+                f"**{len(targets)}** item(s) older than today ({today.isoformat()}) · "
+                f"**{_human_bytes(total_bytes)}** reclaimable. "
+                "Today's logs and any running session are kept."
+            )
+        else:
+            st.caption(f"No logs older than today ({today.isoformat()}). Nothing to clean.")
+    with btn_col:
+        clear = st.button(
+            "  Clear old logs",
+            type="secondary",
+            disabled=not targets,
+            help="Delete rotated logs, live audit folders, and live session folders dated before today.",
+        )
+
+    if targets:
+        with st.expander(f"Preview — {len(targets)} item(s) to delete"):
+            for t in targets:
+                kind = "📁" if t.is_dir else "📄"
+                st.text(f"{kind} [{t.label}] {t.path}  ·  {_human_bytes(t.size_bytes)}")
+
+    if clear:
+        result = purge_logs(targets)
+        if result["count"]:
+            st.success(
+                f"Removed {result['count']} item(s), freed {_human_bytes(result['freed_bytes'])}."
+            )
+        if result["errors"]:
+            st.error("Some items could not be removed:")
+            for err in result["errors"]:
+                st.text(err)
+        st.rerun()
 
 
 def render() -> None:
@@ -132,6 +188,10 @@ def render() -> None:
             )
         else:
             st.info("No log lines match the current filter.")
+
+    # ── Log maintenance ───────────────────────────────────────────────────────
+    st.divider()
+    _render_log_maintenance()
 
     # ── System info ───────────────────────────────────────────────────────────
     st.divider()

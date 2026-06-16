@@ -25,6 +25,7 @@ from src.ui.pages import (
     backtest,
     kite_auth,
     live_monitor,
+    live_sim,
     logs_diagnostics,
     strategy_config,
     trade_journal,
@@ -398,6 +399,135 @@ footer { display: none !important; }
     text-align: right;
     white-space: nowrap;
 }
+/* ── Advanced Quant Tests ───────────────────────────────────────── */
+.quant-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 4px 0 12px 0;
+}
+.quant-legend-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--c) 45%, transparent);
+    background: color-mix(in srgb, var(--c) 12%, transparent);
+    color: var(--c);
+    font-size: 0.66rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+}
+.quant-legend-chip::before {
+    content: "";
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--c);
+}
+.quant-overall {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 16px 20px;
+    margin: 4px 0 14px 0;
+    border: 1px solid color-mix(in srgb, var(--text-color) 10%, transparent);
+    border-left: 5px solid var(--accent, #6b7280);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--accent) 8%, var(--background-color));
+}
+.quant-overall-score {
+    font-size: 2.4rem;
+    font-weight: 850;
+    line-height: 1;
+    color: var(--text-color);
+}
+.quant-overall-score span {
+    font-size: 1rem;
+    font-weight: 700;
+    color: color-mix(in srgb, var(--text-color) 50%, transparent);
+}
+.quant-overall-grade {
+    font-size: 1.05rem;
+    font-weight: 850;
+    letter-spacing: 0.05em;
+}
+.quant-overall-sub {
+    margin-top: 3px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: color-mix(in srgb, var(--text-color) 55%, transparent);
+}
+.quant-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin: 6px 0 12px 0;
+}
+.quant-card {
+    display: flex;
+    flex-direction: column;
+    padding: 11px 13px;
+    border: 1px solid color-mix(in srgb, var(--text-color) 10%, transparent);
+    border-top: 3px solid var(--accent, #6b7280);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--background-color) 96%, var(--text-color) 4%);
+}
+.quant-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.quant-card-label {
+    color: color-mix(in srgb, var(--text-color) 68%, transparent);
+    font-size: 0.68rem;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    line-height: 1.15;
+}
+.quant-card-pill {
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border-radius: 999px;
+    color: #ffffff;
+    font-size: 0.58rem;
+    font-weight: 850;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+}
+.quant-card-value {
+    margin-top: 8px;
+    color: var(--text-color);
+    font-size: 1.45rem;
+    font-weight: 830;
+    line-height: 1.02;
+}
+.quant-card-detail {
+    margin-top: 4px;
+    color: color-mix(in srgb, var(--text-color) 55%, transparent);
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1.2;
+}
+.quant-card-explain {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed color-mix(in srgb, var(--text-color) 12%, transparent);
+    color: color-mix(in srgb, var(--text-color) 62%, transparent);
+    font-size: 0.72rem;
+    font-weight: 500;
+    line-height: 1.35;
+}
+@media (max-width: 1100px) {
+    .quant-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+    .quant-grid { grid-template-columns: 1fr; }
+    .quant-overall-score { font-size: 1.9rem; }
+}
 @media (max-width: 900px) {
     .algo-nav-top,
     .algo-nav-bottom { align-items: flex-start; flex-direction: column; }
@@ -503,6 +633,7 @@ _NAV = [
     ("strategy", "Strategy", "fa-sliders", strategy_config),
     ("journal", "Journal", "fa-book-open", trade_journal),
     ("live", "Live", "fa-desktop", live_monitor),
+    ("livesim", "Live Sim", "fa-stopwatch-20", live_sim),
     ("kite", "Kite", "fa-key", kite_auth),
     ("logs", "Logs", "fa-file-lines", logs_diagnostics),
 ]
