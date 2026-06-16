@@ -108,11 +108,21 @@ lag drops to just the first-tick-of-next-bar latency (sub-second) — at the cos
         st.session_state.pop(state_key, None)
 
     if run:
+        progress = st.progress(0.0, text="Starting live execution simulation...")
+
+        def on_progress(done: int, total: int, checks: int) -> None:
+            progress.progress(
+                min(1.0, done / max(total, 1)),
+                text=f"Simulating {done}/{total} {timeframe} days · {checks} checks",
+            )
+
         with st.spinner(f"Simulating {runs} {timeframe} days × {len(modes)} mode(s) through the live path..."):
             st.session_state[state_key] = sim.run_batch(int(runs), int(seed), float(settle),
                                                         wait_min=int(wait_min), modes=tuple(modes),
-                                                        timeframe=str(timeframe))
+                                                        timeframe=str(timeframe),
+                                                        progress_callback=on_progress)
             st.session_state[sig_key] = signature
+        progress.progress(1.0, text="Simulation complete")
 
     summary = st.session_state.get(state_key)
     if summary is None:

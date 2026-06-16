@@ -1123,14 +1123,14 @@ def _render_launch_controls(values: LiveMonitorFormValues, kite_connected: bool,
     help_text = "; ".join(disabled_reasons) if disabled_reasons else "Starts a separate KiteTicker worker process."
 
     col_start, col_stop = st.columns(2)
-    if col_start.button(start_label, disabled=start_disabled, width="stretch", help=help_text):
+    if col_start.button(start_label, type="primary", disabled=start_disabled, width="stretch", help=help_text):
         try:
             start_worker(values)
             st.success("Worker launch requested.")
             st.rerun()
         except Exception as exc:
             st.error(f"Could not start worker: {exc}")
-    if col_stop.button("Stop Worker", disabled=stop_disabled, width="stretch", help="Stops the tracked worker process") and state:
+    if col_stop.button("Stop Worker", type="primary", disabled=stop_disabled, width="stretch", help="Stops the tracked worker process") and state:
         stop_worker(state)
         st.warning("Stop requested for worker.")
         st.rerun()
@@ -1629,7 +1629,7 @@ def render() -> None:
             )
             return
 
-        if st.button("Refresh", type="secondary"):
+        if st.button("Refresh", type="primary"):
             st.session_state.pop("_monitor_data", None)
 
         if "_monitor_data" not in st.session_state:

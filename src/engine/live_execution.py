@@ -94,6 +94,12 @@ class LiveSignalExecutor:
             self.audit.log_trade(self._signal_row(signal, token, "ENTRY_SKIPPED", reason, entry_cap))
             return LiveExecutionResult(status="SKIPPED", reason=reason)
 
+        duplicate_position_reason = self._broker_duplicate_position_reason(signal.symbol)
+        if duplicate_position_reason:
+            logger.warning("Live entry skipped session_id={} symbol={} reason={}", self.session_id, signal.symbol, duplicate_position_reason)
+            self.audit.log_trade(self._signal_row(signal, token, "ENTRY_SKIPPED", duplicate_position_reason, entry_cap))
+            return LiveExecutionResult(status="SKIPPED", reason=duplicate_position_reason)
+
         initial_tick = self.tick_store.get(token)
         if initial_tick is None or initial_tick.executable_buy_price > entry_cap:
             reason = "Waiting for executable buy price to return inside entry cap"
@@ -174,6 +180,27 @@ class LiveSignalExecutor:
             )
 
         if not entry_order or not entry_order.is_success:
+            if entry_order and not entry_order.is_terminal:
+                entry_order = self._cancel_entry_order_verified(entry_order, entry_context)
+                if self._has_entry_fill(entry_order):
+                    logger.warning(
+                        "Entry order filled during timeout cancellation session_id={} symbol={} order_id={} filled={}",
+                        self.session_id,
+                        signal.symbol,
+                        entry_order.order_id,
+                        entry_order.filled_quantity,
+                    )
+                    return self._activate_filled_entry(
+                        signal,
+                        token,
+                        entry_order,
+                        wait_result.tick,
+                        entry_cap,
+                        wait_result.checks,
+                        order_quantity,
+                        entry_state_key,
+                        partial=not entry_order.is_success,
+                    )
             reason = self._entry_order_failure_reason(entry_order)
             logger.warning(
                 "Live entry order did not complete session_id={} symbol={} reason={} order_id={} status={}",
@@ -183,18 +210,6 @@ class LiveSignalExecutor:
                 entry_order.order_id if entry_order else "",
                 entry_order.status if entry_order else "",
             )
-            if entry_order and not entry_order.is_terminal:
-                try:
-                    cancelled = self.order_client.cancel_order(entry_order.order_id, self.live_config.order_variety)
-                    self.audit.log_order(self._order_row("ENTRY", cancelled, "Entry order timeout cancellation", context=entry_context))
-                except Exception as exc:
-                    logger.exception("Entry order timeout cancellation failed for {}: {}", entry_order.order_id, exc)
-                    self._log_failure(
-                        component="ORDER_MANAGER",
-                        reason="Entry order timeout cancellation failed",
-                        exc=exc,
-                        recovery_action="Check broker order book manually for the timed-out entry order",
-                    )
             self.audit.log_trade(self._signal_row(signal, token, "ENTRY_SKIPPED", reason, entry_cap, wait_result.tick, entry_order))
             return LiveExecutionResult(status="SKIPPED", reason=reason, checks=wait_result.checks, entry_order=entry_order, tick=wait_result.tick)
 
@@ -454,6 +469,21 @@ class LiveSignalExecutor:
             reference_price,
         )
 
+        gtt_stop_order = self._completed_gtt_stop_order(trade)
+        if gtt_stop_order is not None:
+            if gtt_stop_order.is_success:
+                trade.close_trade(gtt_stop_order.average_price or gtt_stop_order.price, self._now(), ExitReason.STOP_LOSS, TradeStatus.CLOSED)
+                if self.active_trade and self.active_trade.trade_id == trade.trade_id:
+                    self.active_trade = None
+                self._persist_trade_state(trade)
+                self.audit.log_trade(
+                    self._trade_row(trade, token, "FORCE_EXIT_SKIPPED", "GTT stop order already completed before force-exit", tick, exit_order=gtt_stop_order)
+                )
+                return LiveExecutionResult(status="CLOSED", reason=ExitReason.STOP_LOSS.value, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=gtt_stop_order, tick=tick)
+            reason = "Force-exit blocked because GTT stop sell is already pending; manual broker reconciliation required"
+            self.audit.log_trade(self._trade_row(trade, token, "FORCE_EXIT_PENDING", reason, tick, exit_order=gtt_stop_order))
+            return LiveExecutionResult(status="EXIT_PENDING", reason=reason, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=gtt_stop_order, tick=tick)
+
         if not self._delete_gtt_stop_backup(trade, token, "Force-exit requested", required=True):
             reason = "Force-exit blocked because GTT stop backup could not be deleted; manual square-off required"
             self.audit.log_trade(self._trade_row(trade, token, "FORCE_EXIT_PENDING", reason, tick))
@@ -489,11 +519,48 @@ class LiveSignalExecutor:
             tag=self._tag("FEX"),
         )
         context = self._trade_order_context(trade, token, tick)
-        exit_order = self._place_order_with_audit("FORCE_EXIT", request, "Force-exit market square-off placed", context)
-        resolved = self._wait_for_terminal_order(exit_order, self.live_config.exit_timeout_seconds) if exit_order else None
-        resolved = resolved or exit_order
+        attempts = max(1, self.live_config.force_exit_max_attempts)
+        resolved: Optional[OrderSnapshot] = None
+        for attempt in range(1, attempts + 1):
+            exit_order = self._place_order_idempotent(
+                "FORCE_EXIT",
+                self._trade_state_key(trade, "FORCE_EXIT"),
+                request,
+                "Force-exit market square-off placed",
+                context,
+            )
+            resolved = self._wait_for_terminal_order(exit_order, self.live_config.exit_timeout_seconds) if exit_order else None
+            resolved = resolved or exit_order
+            if resolved is not None and resolved.is_success:
+                break
+            if attempt < attempts:
+                logger.warning(
+                    "Force-exit attempt {} of {} did not complete session_id={} trade_id={} order_id={} status={}; retrying",
+                    attempt,
+                    attempts,
+                    self.session_id,
+                    trade.trade_id,
+                    resolved.order_id if resolved else "",
+                    resolved.status if resolved else "",
+                )
+                # Idempotency reuses an open order and re-places a failed one, so retrying
+                # never double-sells; a rejected square-off simply gets another attempt.
+                self.audit.log_trade(
+                    self._trade_row(
+                        trade,
+                        token,
+                        "FORCE_EXIT_RETRY",
+                        f"Force-exit attempt {attempt} of {attempts} did not complete; retrying square-off",
+                        tick,
+                        exit_order=resolved,
+                    )
+                )
+                sleep(self.live_config.exit_retry_delay_seconds)
         if resolved is None or not resolved.is_success:
-            reason = "Force-exit market order did not complete; manual square-off required before market close"
+            reason = (
+                f"Force-exit market order did not complete after {attempts} attempt(s); "
+                "manual square-off required before market close"
+            )
             trade.metadata["force_exit_pending"] = True
             self.audit.log_trade(self._trade_row(trade, token, "FORCE_EXIT_PENDING", reason, tick, exit_order=resolved))
             self.audit.log_failure(
@@ -767,6 +834,14 @@ class LiveSignalExecutor:
             if not can_place_stop_exit:
                 return None
 
+        if reason == ExitReason.TARGET:
+            gtt_stop_order = self._completed_gtt_stop_order(trade)
+            if gtt_stop_order is not None:
+                self.audit.log_order(
+                    self._order_row("GTT_STOP", gtt_stop_order, "GTT stop backup already triggered; not placing target fallback sell", context=context)
+                )
+                return gtt_stop_order
+
         if not order_id:
             active_exit = self._resolve_active_software_exit_order(trade, reason, instrument_token)
             if active_exit is not None and active_exit.is_success:
@@ -788,6 +863,12 @@ class LiveSignalExecutor:
                             self._order_row(reason.value, post_cancel, "Resting exit order filled during cancel race; using broker fill instead of new market order", context=context)
                         )
                         return post_cancel
+                    if post_cancel is None or not post_cancel.is_terminal:
+                        return None
+
+        if reason == ExitReason.TARGET and self.live_config.software_exit_only:
+            if not self._delete_gtt_stop_backup(trade, instrument_token, "Software target fallback exit requested", required=True):
+                return None
 
         stop_limit_exit = self.live_config.software_exit_only and reason == ExitReason.STOP_LOSS
         request = OrderRequest(
@@ -924,6 +1005,12 @@ class LiveSignalExecutor:
         trigger_id = str(trade.metadata.get("gtt_stop_trigger_id") or persisted.get("trigger_id") or "")
         if not trigger_id or persisted.get("deleted"):
             return True
+        current_gtt = self.order_client.get_gtt(trigger_id)
+        if isinstance(current_gtt, Mapping) and str(current_gtt.get("status", "")).lower() in {"deleted", "cancelled", "expired", "rejected"}:
+            self._state.record(state_key, {"deleted": True, "deleted_reason": f"Broker status {current_gtt.get('status')} before delete: {reason}"})
+            trade.metadata["gtt_stop_trigger_id"] = ""
+            self.audit.log_order(self._gtt_order_row(trade, instrument_token, trigger_id, str(current_gtt.get("status", "")).upper(), reason))
+            return True
         try:
             self.order_client.delete_gtt(trigger_id)
         except Exception as exc:
@@ -962,18 +1049,21 @@ class LiveSignalExecutor:
             order_id = str(order_result.get("order_id") or result.get("order_id") or "")
             if not order_id or status in {"failed", "rejected"}:
                 continue
+            broker_order = self._get_order_snapshot(order_id, "GTT stop triggered order status lookup failed")
+            if broker_order is not None:
+                return broker_order
             return OrderSnapshot(
                 order_id=order_id,
-                status="COMPLETE",
+                status="PENDING",
                 symbol=trade.symbol,
                 exchange=self.strategy_config.exchange,
                 order_type="LIMIT",
                 side=Side.SELL.value,
                 quantity=trade.quantity,
-                filled_quantity=trade.quantity,
-                pending_quantity=0,
+                filled_quantity=0,
+                pending_quantity=trade.quantity,
                 price=float(order.get("price") or self._software_stop_exit_price(trade)),
-                average_price=float(order.get("price") or self._software_stop_exit_price(trade)),
+                average_price=0.0,
                 raw=dict(order),
             )
         return None
@@ -1065,6 +1155,37 @@ class LiveSignalExecutor:
             refreshed = self._get_order_snapshot(latest.order_id, "Order terminal-status lookup failed")
             if refreshed is not None:
                 latest = refreshed
+
+    def _cancel_entry_order_verified(self, entry_order: OrderSnapshot, entry_context: Mapping[str, Any]) -> OrderSnapshot:
+        """Cancel a non-terminal entry order and re-check, surfacing a fill that raced the cancel.
+
+        Mirrors ``_cancel_order_verified`` for the entry leg: a limit order can fill at
+        the broker in the instant we cancel it (or the cancel can be rejected because the
+        order already moved to COMPLETE). Re-fetching after the cancel keeps the executor
+        from returning SKIPPED on a position that is actually long — which would leak an
+        unmonitored naked position with no stop/target.
+        """
+        latest = entry_order
+        cancelled: Optional[OrderSnapshot] = None
+        try:
+            cancelled = self.order_client.cancel_order(entry_order.order_id, self.live_config.order_variety)
+            self.audit.log_order(self._order_row("ENTRY", cancelled, "Entry order timeout cancellation", context=entry_context))
+        except Exception as exc:
+            logger.exception("Entry order timeout cancellation failed for {}: {}", entry_order.order_id, exc)
+            self._log_failure(
+                component="ORDER_MANAGER",
+                reason="Entry order timeout cancellation failed",
+                exc=exc,
+                recovery_action="Check broker order book manually for the timed-out entry order",
+            )
+        refreshed = self._get_order_snapshot(
+            entry_order.order_id,
+            "Entry order status re-check after timeout cancellation",
+        )
+        candidate = refreshed or cancelled
+        if candidate is not None:
+            latest = self._best_partial_entry_snapshot(entry_order, candidate)
+        return latest
 
     def _finalize_partial_entry_order(self, entry_order: OrderSnapshot, entry_context: Mapping[str, Any]) -> OrderSnapshot:
         latest = entry_order
@@ -1261,6 +1382,16 @@ class LiveSignalExecutor:
     ) -> Optional[OrderSnapshot]:
         persisted = self._state.get(state_key)
         persisted_order_id = str(persisted.get("order_id") or "")
+        if persisted_order_id and not self._persisted_order_matches_request(persisted, request):
+            self.audit.log_order(
+                self._order_row(
+                    role,
+                    OrderSnapshot(order_id=persisted_order_id, status="IGNORED", symbol=request.symbol, exchange=request.exchange, order_type=request.order_type, side=request.side.value, quantity=request.quantity),
+                    f"{role} persisted order id ignored because request details changed",
+                    context=context,
+                )
+            )
+            persisted_order_id = ""
         if persisted_order_id:
             existing = self._get_order_snapshot(persisted_order_id, f"{role} idempotency lookup")
             if existing is not None and not existing.is_failed:
@@ -1314,6 +1445,32 @@ class LiveSignalExecutor:
                 },
             )
         return order
+
+    @staticmethod
+    def _persisted_order_matches_request(persisted: Mapping[str, Any], request: OrderRequest) -> bool:
+        checks = {
+            "symbol": request.symbol,
+            "exchange": request.exchange,
+            "side": request.side.value,
+            "quantity": request.quantity,
+        }
+        for key, expected in checks.items():
+            if key in persisted and str(persisted.get(key)) != str(expected):
+                return False
+        return True
+
+    def _broker_duplicate_position_reason(self, symbol: str) -> str:
+        try:
+            positions = self.order_client.get_positions()
+        except Exception as exc:
+            if self.strategy_config.mode.value == "LIVE":
+                return f"Broker position lookup failed before entry; duplicate-entry protection blocked order: {exc}"
+            logger.warning("Broker position lookup failed before entry session_id={} symbol={}: {}", self.session_id, symbol, exc)
+            return ""
+        position_quantity = self._position_quantity_for_symbol(positions, self.strategy_config.exchange, symbol)
+        if position_quantity != 0:
+            return f"Broker position already exists qty={position_quantity}; duplicate entry blocked"
+        return ""
 
     def _get_order_snapshot(self, order_id: str, reason: str) -> Optional[OrderSnapshot]:
         try:

@@ -30,6 +30,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -394,7 +395,8 @@ def _run_one(candles: list[dict], gt: dict, cfg: StrategyConfig, live_cfg: LiveE
 # Batch
 # ---------------------------------------------------------------------------
 def run_batch(runs: int, seed: int, settle: float, wait_min: int = 50,
-              modes: tuple[str, ...] = ALL_MODES, timeframe: str = DEFAULT_TIMEFRAME) -> dict:
+              modes: tuple[str, ...] = ALL_MODES, timeframe: str = DEFAULT_TIMEFRAME,
+              progress_callback: Callable[[int, int, int], None] | None = None) -> dict:
     rng = np.random.default_rng(seed)
     cfg = _strategy_cfg(wait_min, timeframe)
     live_cfg = _live_cfg()
@@ -402,10 +404,12 @@ def run_batch(runs: int, seed: int, settle: float, wait_min: int = 50,
     by_mode: dict[str, dict] = {m: {"checks": 0, "passed": 0, "failed": [], "lags": []} for m in modes}
     results: list[SimResult] = []
     no_setup = 0
-    for _ in range(runs):
+    for scenario_no in range(1, runs + 1):
         gen = _generate_valid(rng, cfg)
         if gen is None:
             no_setup += 1
+            if progress_callback is not None:
+                progress_callback(scenario_no, runs, len(results))
             continue
         candles, gt = gen
         delta = float(rng.uniform(0.05, 1.0))  # realistic first-tick-of-next-bar latency
@@ -420,6 +424,8 @@ def run_batch(runs: int, seed: int, settle: float, wait_min: int = 50,
                 d["failed"].append(r)
             if r.trade_taken:
                 d["lags"].append(r.lag_seconds)
+        if progress_callback is not None:
+            progress_callback(scenario_no, runs, len(results))
 
     failed = [r for r in results if not r.ok]
     return {

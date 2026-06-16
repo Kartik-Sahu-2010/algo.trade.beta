@@ -23,8 +23,15 @@ from src.engine.quant_analysis import (
     QuantReport,
     run_quant_analysis,
 )
+from src.strategies.registry import list_strategy_definitions
 from src.ui.backtest.models import BacktestFormValues
 from src.ui.backtest.robustness import can_run_sweep, run_multi_strike_sweep, sweep_signature
+from src.ui.backtest.rolling_sweep import (
+    RollingSweepResult,
+    can_run_rolling_sweep,
+    rolling_signature,
+    run_rolling_atm_sweep,
+)
 
 _RATING_COLOR = {
     RATING_EXCELLENT: "#15803d",
@@ -71,6 +78,29 @@ _CATEGORY_ORDER = [
 ]
 
 
+def _strategy_display_name(strategy_key: str) -> str:
+    for definition in list_strategy_definitions():
+        if definition.key == strategy_key:
+            return definition.name
+    return strategy_key
+
+
+def _config_label(values: BacktestFormValues) -> str:
+    """One-line summary of the strategy + key params a sweep actually ran with."""
+    return (
+        f"{_strategy_display_name(values.strategy_key)} · "
+        f"EMA {values.fast_ema}/{values.slow_ema} · RR {values.rr:g}"
+    )
+
+
+def _render_config_label(values: BacktestFormValues) -> None:
+    """Stamp the active strategy/EMA onto a sweep result so it is self-verifying."""
+    st.html(
+        '<div class="compact-section-title"><i class="fa-solid fa-gear"></i>'
+        f'<span>Ran with {html.escape(_config_label(values))}</span></div>'
+    )
+
+
 def render_quant_tests_tab(
     result,
     params: dict[str, object],
@@ -85,10 +115,14 @@ def render_quant_tests_tab(
     _render_legend()
 
     if values is not None and can_run_sweep(values):
-        _render_sweep_section(values, key_prefix)
-        st.divider()
-        with st.expander("This instrument only (single-strike durability)", expanded=False):
-            _render_single_durability(result, key_prefix)
+        fixed_tab, rolling_tab = st.tabs(["Fixed Strikes", "Rolling ATM (per-day)"])
+        with fixed_tab:
+            _render_sweep_section(values, key_prefix)
+            st.divider()
+            with st.expander("This instrument only (single-strike durability)", expanded=False):
+                _render_single_durability(result, key_prefix)
+        with rolling_tab:
+            _render_rolling_section(values, key_prefix)
     else:
         _render_single_durability(result, key_prefix)
 
@@ -136,6 +170,7 @@ def _render_sweep_section(values: BacktestFormValues, key_prefix: str) -> None:
         return
 
     _render_confidence_banner(verdict)
+    _render_config_label(values)
     if verdict.metrics:
         _render_metric_grid(verdict.metrics)
     _render_variant_table(verdict)
@@ -143,6 +178,79 @@ def _render_sweep_section(values: BacktestFormValues, key_prefix: str) -> None:
         _render_monte_carlo(verdict.pooled_monte_carlo, f"{key_prefix}_sweep", pooled=True)
     if verdict.note:
         st.caption(verdict.note)
+
+
+def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None:
+    st.markdown("#### Rolling ATM Sweep — strikes follow the index each day")
+    st.caption(
+        f"For every trading day, reads **{values.opt_underlying}**'s daily OPEN, snaps it to the nearest listed strike "
+        f"(that day's ATM), tests **ATM ± N** strikes for both CE and PE, and only counts each strike on the day it was "
+        "near-the-money. Results pool by relative moneyness (ATM, ATM+1, ATM-1, …) — the way an intraday options trader "
+        "actually rolls strikes, rather than holding one fixed strike all period."
+    )
+
+    if not can_run_rolling_sweep(values):
+        st.info("Rolling ATM sweep needs an **Option** underlying loaded from **Kite Connect**.")
+        return
+
+    ctrl, btn = st.columns([3, 1])
+    with ctrl:
+        offset_count = st.slider(
+            "Strikes each side of ATM (per day)", min_value=1, max_value=5, value=1, step=1,
+            key=f"{key_prefix}_rolling_offsets",
+            help="1 = ATM, ATM+1, ATM-1 (3 strikes/day × CE/PE). The center moves with the index each day.",
+        )
+    with btn:
+        st.write("")
+        st.write("")
+        run = st.button("Run Rolling Sweep", type="primary", key=f"{key_prefix}_run_rolling")
+
+    state_key = f"_rolling_result_{key_prefix}"
+    sig_key = f"_rolling_sig_{key_prefix}"
+    signature = rolling_signature(values, offset_count)
+    if st.session_state.get(sig_key) != signature:
+        st.session_state.pop(state_key, None)
+
+    if run:
+        outcome = run_rolling_atm_sweep(values, offset_count)
+        if outcome is not None:
+            st.session_state[state_key] = outcome
+            st.session_state[sig_key] = signature
+
+    outcome: RollingSweepResult | None = st.session_state.get(state_key)
+    if outcome is None:
+        st.info(
+            f"Press **Run Rolling Sweep** to test ATM ± {offset_count} strikes per day across the period. "
+            "This downloads the index daily candles plus each day's near-the-money option data, so the first run may take a while."
+        )
+        return
+
+    verdict = outcome.verdict
+    _render_confidence_banner(verdict)
+    _render_config_label(values)
+    st.caption(
+        f"Traded on **{outcome.days_traded}** day(s) · {outcome.strikes_per_day} strikes/day planned "
+        f"(ATM ± {(outcome.strikes_per_day - 1) // 2}) × CE/PE."
+    )
+    if verdict.metrics:
+        _render_metric_grid(verdict.metrics)
+    _render_variant_table(verdict)
+    _render_rolling_daily(outcome.daily)
+    if verdict.pooled_monte_carlo:
+        _render_monte_carlo(verdict.pooled_monte_carlo, f"{key_prefix}_rolling", pooled=True)
+    note = outcome.note or verdict.note
+    if note:
+        st.caption(note)
+
+
+def _render_rolling_daily(daily) -> None:
+    if daily is None or daily.empty:
+        return
+    st.html(
+        '<div class="compact-section-title"><i class="fa-solid fa-calendar-days"></i>'
+        '<span>Per-Day Ledger (ATM follows the index)</span></div>'
+    )
+    st.dataframe(daily, width="stretch", hide_index=True)
 
 
 def _render_confidence_banner(verdict: DurabilityVerdict) -> None:

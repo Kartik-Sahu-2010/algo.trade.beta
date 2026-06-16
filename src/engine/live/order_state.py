@@ -17,9 +17,12 @@ class LiveOrderStateStore:
 
     def __init__(self, path: str | Path | None) -> None:
         self.path = Path(path) if path else None
+        self._memory: dict[str, Any] = {"signals": {}}
 
     def read(self) -> dict[str, Any]:
-        if self.path is None or not self.path.exists():
+        if self.path is None:
+            return self._memory
+        if not self.path.exists():
             return {"signals": {}}
         try:
             with self.path.open() as handle:
@@ -45,6 +48,7 @@ class LiveOrderStateStore:
 
     def write(self, data: Mapping[str, Any]) -> None:
         if self.path is None:
+            self._memory = dict(data)
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.path.with_suffix(".tmp")

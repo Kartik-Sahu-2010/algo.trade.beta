@@ -165,7 +165,8 @@ def _sweep_config(values: BacktestFormValues, strike_count: int) -> SweepConfig:
     )
 
 
-def _backtest_variant(provider, cfg: SweepConfig, strike: float, opt_type: str, underlying: str) -> np.ndarray | None:
+def _run_series_trades(provider, cfg: SweepConfig, strike: float, opt_type: str, underlying: str) -> pd.DataFrame | None:
+    """Backtest one strike/type over the full range; return the raw trades DataFrame."""
     token = resolve_nfo_token(underlying, cfg.expiry, strike, opt_type)
     if token is None:
         return None
@@ -197,7 +198,14 @@ def _backtest_variant(provider, cfg: SweepConfig, strike: float, opt_type: str, 
     )
     strategy = create_strategy(cfg.strategy_key, config)
     result = BacktestEngine(strategy, config).run(candles)
-    return _variant_pnls(result.trades)
+    return result.trades
+
+
+def _backtest_variant(provider, cfg: SweepConfig, strike: float, opt_type: str, underlying: str) -> np.ndarray | None:
+    trades = _run_series_trades(provider, cfg, strike, opt_type, underlying)
+    if trades is None:
+        return None
+    return _variant_pnls(trades)
 
 
 def _variant_pnls(trades: pd.DataFrame) -> np.ndarray:

@@ -17,7 +17,7 @@ from src.core.enums import SignalType
 from src.engine.fake_order_client import FakeLiveOrderClient
 from src.engine.live_audit import LiveCsvAuditLogger
 from src.engine.live_execution import LatestTickStore, LiveSignalExecutor, round_to_tick
-from src.engine.live_models import MarketTick, OrderRequest
+from src.engine.live_models import MarketTick, OrderRequest, OrderSnapshot
 from src.engine.live_order_client import KiteOrderClient
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -210,6 +210,74 @@ class MarketExitStaysOpenClient(FakeLiveOrderClient):
         return snapshot
 
 
+class ExistingPositionClient(FakeLiveOrderClient):
+    def get_positions(self):
+        return {"net": [{"exchange": "NFO", "tradingsymbol": "NIFTY26JUN25000CE", "quantity": 75}]}
+
+
+class EntryFillsDuringTimeoutCancelClient(FakeLiveOrderClient):
+    """BUY limit stays OPEN through the entry timeout, then fills at the broker exactly
+    as the executor cancels it. The verified cancel must surface the fill and open the
+    trade instead of leaking an unmonitored long with no stop/target."""
+
+    def place_order(self, request: OrderRequest):
+        snapshot = super().place_order(request)
+        if request.side == Side.BUY:
+            pending = replace(snapshot, status="OPEN", filled_quantity=0, pending_quantity=request.quantity, average_price=0.0)
+            self.orders[snapshot.order_id] = pending
+            return pending
+        return snapshot
+
+    def cancel_order(self, order_id: str, variety: str = "regular"):
+        snapshot = self.orders.get(order_id)
+        if snapshot is not None and snapshot.side == Side.BUY.value:
+            self.cancelled_order_ids.append(order_id)
+            return self.complete_order(order_id, average_price=snapshot.price)
+        return super().cancel_order(order_id, variety)
+
+
+class EntryCancelRaisesAfterFillClient(EntryFillsDuringTimeoutCancelClient):
+    """The BUY fills at the broker, so the cancel call itself is rejected (raises).
+
+    Mirrors Kite refusing to cancel an order that already moved to COMPLETE. A status
+    re-check after the failed cancel must surface the fill and open the trade.
+    """
+
+    def cancel_order(self, order_id: str, variety: str = "regular"):
+        snapshot = self.orders.get(order_id)
+        if snapshot is not None and snapshot.side == Side.BUY.value:
+            self.cancelled_order_ids.append(order_id)
+            self.complete_order(order_id, average_price=snapshot.price)
+            raise RuntimeError("Kite cancel rejected: order is already complete")
+        return super().cancel_order(order_id, variety)
+
+
+class ForceExitRejectsThenFillsClient(FakeLiveOrderClient):
+    """First force-exit market square-off is rejected; the retry fills."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.force_exit_attempts = 0
+
+    def place_order(self, request: OrderRequest):
+        snapshot = super().place_order(request)
+        if request.side == Side.SELL and request.order_type == "MARKET":
+            self.force_exit_attempts += 1
+            if self.force_exit_attempts == 1:
+                return self.reject_order(snapshot.order_id, "Force-exit rejected once")
+        return snapshot
+
+
+class ForceExitAlwaysRejectsClient(FakeLiveOrderClient):
+    """Every force-exit market square-off is rejected by the broker."""
+
+    def place_order(self, request: OrderRequest):
+        snapshot = super().place_order(request)
+        if request.side == Side.SELL and request.order_type == "MARKET":
+            return self.reject_order(snapshot.order_id, "Force-exit rejected")
+        return snapshot
+
+
 def _trade_rows(tmp_path: Path) -> list[dict[str, str]]:
     path = tmp_path / "2026-06-15" / "trade_audit_2026-06-15.csv"
     with path.open() as handle:
@@ -367,6 +435,23 @@ class TestLiveSignalExecutor:
         assert order_client.cancelled_order_ids == []
         assert gtt_trigger_id in order_client.deleted_gtt_ids
 
+    def test_software_target_fallback_deletes_gtt_before_emergency_sell(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path)
+        executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+        gtt_trigger_id = str(entry_result.trade.metadata["gtt_stop_trigger_id"])
+
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=185.0, best_bid=185.0, timestamp=_ts()))
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.2)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "TARGET"
+        assert gtt_trigger_id in order_client.deleted_gtt_ids
+        sell_requests = [request for request in order_client.requests if request.side == Side.SELL]
+        assert [request.order_type for request in sell_requests] == ["LIMIT", "MARKET"]
+
     def test_software_exit_stop_buffer_cancels_target_then_places_market_sell(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path)
         executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
@@ -416,6 +501,18 @@ class TestLiveSignalExecutor:
         order_client.gtts[trigger_id]["orders"][0]["result"] = {
             "order_result": {"status": "success", "order_id": "GTT-SELL-1"}
         }
+        order_client.orders["GTT-SELL-1"] = OrderSnapshot(
+            order_id="GTT-SELL-1",
+            status="COMPLETE",
+            symbol="NIFTY26JUN25000CE",
+            exchange="NFO",
+            order_type="LIMIT",
+            side=Side.SELL.value,
+            quantity=75,
+            filled_quantity=75,
+            average_price=144.0,
+            price=144.0,
+        )
 
         tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=146.0, best_bid=146.0, timestamp=_ts()))
         exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.2)
@@ -424,6 +521,38 @@ class TestLiveSignalExecutor:
         assert exit_result.reason == "STOP_LOSS"
         assert exit_result.exit_order is not None
         assert exit_result.exit_order.order_id == "GTT-SELL-1"
+        sell_requests = [request for request in order_client.requests if request.side == Side.SELL]
+        assert [request.order_type for request in sell_requests] == ["LIMIT"]
+
+    def test_software_stop_gtt_pending_sell_does_not_place_duplicate_sell(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path)
+        executor.live_config = _live_cfg(tmp_path, software_exit_only=True, exit_timeout_seconds=0.01, exit_retry_delay_seconds=0.05)
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+        trigger_id = str(entry_result.trade.metadata["gtt_stop_trigger_id"])
+        order_client.gtts[trigger_id]["status"] = "triggered"
+        order_client.gtts[trigger_id]["orders"][0]["result"] = {
+            "order_result": {"status": "success", "order_id": "GTT-SELL-OPEN"}
+        }
+        order_client.orders["GTT-SELL-OPEN"] = OrderSnapshot(
+            order_id="GTT-SELL-OPEN",
+            status="OPEN",
+            symbol="NIFTY26JUN25000CE",
+            exchange="NFO",
+            order_type="LIMIT",
+            side=Side.SELL.value,
+            quantity=75,
+            pending_quantity=75,
+            price=144.0,
+        )
+
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=146.0, best_bid=146.0, timestamp=_ts()))
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.02)
+
+        assert exit_result.status == "EXIT_PENDING"
+        assert exit_result.exit_order is not None
+        assert exit_result.exit_order.order_id == "GTT-SELL-OPEN"
         sell_requests = [request for request in order_client.requests if request.side == Side.SELL]
         assert [request.order_type for request in sell_requests] == ["LIMIT"]
 
@@ -457,6 +586,16 @@ class TestLiveSignalExecutor:
         assert second.trade.trade_id == first.trade.trade_id
         assert len(order_client.requests) == first_request_count
         assert len(order_client.gtts) == first_gtt_count
+
+    def test_existing_broker_position_blocks_duplicate_entry(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=ExistingPositionClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+        result = executor.execute_signal(_signal())
+
+        assert result.status == "SKIPPED"
+        assert "Broker position already exists" in result.reason
+        assert order_client.requests == []
 
     def test_software_oco_pending_exit_is_cancelled_before_retry(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=MarketExitStaysOpenClient())
@@ -757,6 +896,22 @@ class TestLiveSignalExecutor:
         force_exit_row = next(row for row in order_rows if row["order_role"] == "FORCE_EXIT")
         assert force_exit_row["market_protection"] == "2.0"
 
+    def test_force_exit_retry_reuses_pending_square_off_order(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, now=_ts("15:15"), order_client=MarketExitStaysOpenClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=154.0, timestamp=_ts("15:15")))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+
+        first = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.2)
+        second = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.2)
+
+        assert first.status == "EXIT_PENDING"
+        assert second.status == "EXIT_PENDING"
+        force_exit_requests = [request for request in order_client.requests if request.order_type == "MARKET" and request.side == Side.SELL]
+        assert len(force_exit_requests) == 1
+        assert first.exit_order is not None and second.exit_order is not None
+        assert first.exit_order.order_id == second.exit_order.order_id
+
     def test_force_exit_uses_protective_fill_and_avoids_double_sell(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path, now=_ts("15:15"))
         tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=154.0, timestamp=_ts("15:15")))
@@ -812,6 +967,92 @@ class TestLiveSignalExecutor:
         assert not any(request.order_type == "MARKET" and request.side == Side.SELL for request in order_client.requests)
         failures = _failure_rows(tmp_path)
         assert any("possible double sell" in row["reason"] for row in failures)
+
+    def test_entry_fill_during_timeout_cancel_is_adopted_not_leaked(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=EntryFillsDuringTimeoutCancelClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+        # BUY stays OPEN through the entry timeout, then fills at the broker as we cancel it.
+        result = executor.execute_signal(_signal())
+
+        # The raced fill must be adopted as an open trade — never returned SKIPPED with a
+        # naked, unmonitored long sitting at the broker.
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        assert result.trade.quantity == 75
+        assert executor.active_trade is not None
+        assert str(result.trade.metadata["entry_order_id"]) in order_client.cancelled_order_ids
+        # Protective target + stop were placed against the adopted fill.
+        assert any(r.order_type == "LIMIT" and r.side == Side.SELL for r in order_client.requests)
+        assert any(r.order_type == "SL-M" for r in order_client.requests)
+
+    def test_entry_fill_when_timeout_cancel_raises_is_adopted(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=EntryCancelRaisesAfterFillClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+        # The fill makes the cancel call itself raise; a status re-check must surface it.
+        result = executor.execute_signal(_signal())
+
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        assert executor.active_trade is not None
+        assert any(r.order_type == "LIMIT" and r.side == Side.SELL for r in order_client.requests)
+        failures = _failure_rows(tmp_path)
+        assert any("Entry order timeout cancellation failed" in row["reason"] for row in failures)
+
+    def test_force_exit_retries_after_rejection_then_squares_off(self, tmp_path):
+        order_client = ForceExitRejectsThenFillsClient()
+        tick_store = LatestTickStore()
+        audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+        executor = LiveSignalExecutor(
+            _strategy_cfg(),
+            _live_cfg(tmp_path, force_exit_max_attempts=3, exit_retry_delay_seconds=0.05),
+            tick_store,
+            order_client,
+            audit,
+            session_id="TESTSESSION",
+            now=lambda: _ts("15:15"),
+        )
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=154.0, timestamp=_ts("15:15")))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.5)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "FORCE_EXIT"
+        assert executor.active_trade is None
+        # First square-off rejected, the retry filled — exactly two market sells attempted.
+        force_exit_requests = [r for r in order_client.requests if r.order_type == "MARKET" and r.side == Side.SELL]
+        assert len(force_exit_requests) == 2
+        trade_rows = _trade_rows(tmp_path)
+        assert any(row["event_type"] == "FORCE_EXIT_RETRY" for row in trade_rows)
+        assert trade_rows[-1]["event_type"] == "FORCE_EXIT"
+
+    def test_force_exit_surfaces_pending_after_exhausting_retries(self, tmp_path):
+        order_client = ForceExitAlwaysRejectsClient()
+        tick_store = LatestTickStore()
+        audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+        executor = LiveSignalExecutor(
+            _strategy_cfg(),
+            _live_cfg(tmp_path, force_exit_max_attempts=3, exit_retry_delay_seconds=0.05),
+            tick_store,
+            order_client,
+            audit,
+            session_id="TESTSESSION",
+            now=lambda: _ts("15:15"),
+        )
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=154.0, timestamp=_ts("15:15")))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.5)
+
+        assert exit_result.status == "EXIT_PENDING"
+        force_exit_requests = [r for r in order_client.requests if r.order_type == "MARKET" and r.side == Side.SELL]
+        assert len(force_exit_requests) == 3
+        failures = _failure_rows(tmp_path)
+        assert any(row["component"] == "FORCE_EXIT" and "3 attempt" in row["reason"] for row in failures)
 
 
 class TestKiteOrderClientSafety:

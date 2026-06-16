@@ -106,6 +106,17 @@ class LiveExecutionConfig(BaseSettings):
     entry_order_timeout_seconds: float = Field(default=5.0, gt=0)
     exit_timeout_seconds: float = Field(default=3.0, gt=0)
     exit_retry_delay_seconds: float = Field(default=0.25, ge=0.05, le=2.0)
+    force_exit_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description=(
+            "Bounded retries for the 15:10 force-exit market square-off. Each attempt "
+            "re-places (or re-polls, via idempotency) before surfacing EXIT_PENDING for "
+            "manual reconciliation, so a single rejected/timed-out square-off does not "
+            "leave the position open without another attempt."
+        ),
+    )
     tick_buffer_points: float = Field(default=0.0, ge=0)
     software_stop_buffer_points: float = Field(
         default=-1.0,
