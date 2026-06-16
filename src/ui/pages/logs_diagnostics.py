@@ -82,23 +82,22 @@ def _render_log_maintenance() -> None:
     targets = collect_old_logs(_REPO_ROOT, today)
     total_bytes = sum(t.size_bytes for t in targets)
 
-    info_col, btn_col = st.columns([3, 1])
-    with info_col:
-        if targets:
-            st.caption(
-                f"**{len(targets)}** item(s) older than today ({today.isoformat()}) · "
-                f"**{_human_bytes(total_bytes)}** reclaimable. "
-                "Today's logs and any running session are kept."
-            )
-        else:
-            st.caption(f"No logs older than today ({today.isoformat()}). Nothing to clean.")
-    with btn_col:
-        clear = st.button(
-            "  Clear old logs",
-            type="secondary",
-            disabled=not targets,
-            help="Delete rotated logs, live audit folders, and live session folders dated before today.",
+    if targets:
+        st.caption(
+            f"**{len(targets)}** item(s) older than today ({today.isoformat()}) · "
+            f"**{_human_bytes(total_bytes)}** reclaimable. "
+            "Today's logs and any running session are kept."
         )
+    else:
+        st.caption(f"No logs older than today ({today.isoformat()}). Nothing to clean.")
+
+    clear = st.button(
+        "  Clear old logs",
+        type="secondary",
+        disabled=not targets,
+        help="Delete rotated logs, live audit folders, and live session folders dated before today.",
+        width="stretch",
+    )
 
     if targets:
         with st.expander(f"Preview — {len(targets)} item(s) to delete"):
@@ -124,26 +123,39 @@ def render() -> None:
 
     log_path = _latest_log_file()
 
-    # ── Controls row ──────────────────────────────────────────────────────────
-    ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([2, 1, 1, 1])
-    with ctrl1:
+    with st.sidebar:
+        st.html(
+            """
+            <div class="sidebar-panel-title">
+                <i class="fa-solid fa-file-lines" aria-hidden="true"></i>
+                <div>
+                    <strong>Log Controls</strong>
+                    <span>Filter, refresh, clean</span>
+                </div>
+            </div>
+            """
+        )
         search = st.text_input(
             "Search", placeholder="symbol / trade_id / keyword…",
-            label_visibility="collapsed",
         )
-    with ctrl2:
         level_filter = st.selectbox(
             "Level",
             ["ALL", "DEBUG", "INFO", "WARNING", "ERROR"],
-            label_visibility="collapsed",
         )
-    with ctrl3:
         n_lines = st.number_input(
             "Lines", min_value=20, max_value=2000, value=200, step=50,
-            label_visibility="collapsed",
         )
-    with ctrl4:
         auto_refresh = st.toggle("Auto-refresh", value=False)
+        if log_path is not None:
+            st.download_button(
+                "\uf019  Download current log",
+                data=log_path.read_bytes(),
+                file_name=log_path.name,
+                mime="text/plain",
+                width="stretch",
+            )
+        st.divider()
+        _render_log_maintenance()
 
     if auto_refresh:
         import time
@@ -164,16 +176,7 @@ def render() -> None:
         if search:
             lines = [l for l in lines if search.lower() in l.lower()]
 
-        cap1, cap2 = st.columns([6, 1])
-        with cap1:
-            st.caption(f"`{log_path}` · {len(lines)} lines shown")
-        with cap2:
-            st.download_button(
-                "\uf019  Download",
-                data=log_path.read_bytes(),
-                file_name=log_path.name,
-                mime="text/plain",
-            )
+        st.caption(f"`{log_path}` · {len(lines)} lines shown")
 
         if lines:
             html = _lines_to_html(lines)
@@ -188,10 +191,6 @@ def render() -> None:
             )
         else:
             st.info("No log lines match the current filter.")
-
-    # ── Log maintenance ───────────────────────────────────────────────────────
-    st.divider()
-    _render_log_maintenance()
 
     # ── System info ───────────────────────────────────────────────────────────
     st.divider()

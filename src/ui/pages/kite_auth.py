@@ -88,6 +88,20 @@ def render() -> None:
     key_ok    = _field_ok(api_key)
     secret_ok = _field_ok(api_secret)
 
+    with st.sidebar:
+        st.html(
+            """
+            <div class="sidebar-panel-title">
+                <i class="fa-solid fa-key" aria-hidden="true"></i>
+                <div>
+                    <strong>Kite Controls</strong>
+                    <span>Login, verify token</span>
+                </div>
+            </div>
+            """
+        )
+        st.caption("Use these controls to refresh and verify your Kite session.")
+
     with st.container(border=True):
         st.markdown("**Step 1 — API Credentials**")
         c1, c2 = st.columns(2)
@@ -117,35 +131,43 @@ def render() -> None:
             st.markdown("**Step 2 — Access Token**")
             st.success(f"Token active: `{_mask(existing_tok, 6)}`")
 
-            col1, col2 = st.columns(2)
-            with col1:
+            with st.sidebar:
                 if st.button("Verify Connection", type="primary", width="stretch"):
                     with st.spinner("Pinging Kite API…"):
                         try:
                             profile = _test_connection(api_key, existing_tok)
-                            name  = profile.get("user_name", "?")
-                            uid   = profile.get("user_id", "?")
-                            email = profile.get("email", "?")
-                            broker = profile.get("broker", "?")
-                            st.markdown(f"""
-<div style="background:rgba(40,167,69,0.08);border:1px solid rgba(40,167,69,0.3);
-border-radius:8px;padding:12px 16px;margin-top:8px;">
-  <div style="font-size:1.05rem;font-weight:700;">{name}</div>
-  <div style="font-size:0.82rem;color:#666;margin-top:4px;">
-    ID: {uid} &nbsp;·&nbsp; {email} &nbsp;·&nbsp; {broker}
-  </div>
-</div>
-""", unsafe_allow_html=True)
+                            st.session_state["kite_verify_profile"] = profile
+                            st.session_state.pop("kite_verify_error", None)
                         except Exception as exc:
-                            st.error(
-                                f"Token invalid or expired: {exc}  \n"
-                                "Click **Re-login** to refresh."
-                            )
-            with col2:
+                            st.session_state["kite_verify_error"] = str(exc)
+                            st.session_state.pop("kite_verify_profile", None)
                 if st.button("Re-login / Refresh Token", width="stretch"):
                     st.session_state.pop("kite_access_token", None)
+                    st.session_state.pop("kite_verify_profile", None)
+                    st.session_state.pop("kite_verify_error", None)
                     _write_env({"KITE_ACCESS_TOKEN": ""})
                     st.rerun()
+
+            if st.session_state.get("kite_verify_profile"):
+                profile = st.session_state["kite_verify_profile"]
+                name  = profile.get("user_name", "?")
+                uid   = profile.get("user_id", "?")
+                email = profile.get("email", "?")
+                broker = profile.get("broker", "?")
+                st.markdown(f"""
+<div style="background:rgba(40,167,69,0.08);border:1px solid rgba(40,167,69,0.3);
+border-radius:8px;padding:12px 16px;margin-top:8px;">
+    <div style="font-size:1.05rem;font-weight:700;">{name}</div>
+    <div style="font-size:0.82rem;color:#666;margin-top:4px;">
+        ID: {uid} &nbsp;·&nbsp; {email} &nbsp;·&nbsp; {broker}
+    </div>
+</div>
+""", unsafe_allow_html=True)
+            if st.session_state.get("kite_verify_error"):
+                st.error(
+                    f"Token invalid or expired: {st.session_state['kite_verify_error']}  \n"
+                    "Click **Re-login** to refresh."
+                )
 
         st.markdown("")
         st.info(
@@ -162,7 +184,9 @@ border-radius:8px;padding:12px 16px;margin-top:8px;">
                 "Click the button below — a Kite login tab opens in your browser.  \n"
                 "After you log in, the access token is captured here automatically."
             )
-            if st.button("Login with Kite", type="primary", width="stretch"):
+            with st.sidebar:
+                login_clicked = st.button("Login with Kite", type="primary", width="stretch")
+            if login_clicked:
                 cb_server.stop()
                 cb_server.start()
                 cb_server.reset()
@@ -171,7 +195,8 @@ border-radius:8px;padding:12px 16px;margin-top:8px;">
             return
 
         login_url = f"https://kite.trade/connect/login?api_key={api_key}&v=3"
-        st.link_button("Open Kite Login Page", login_url, type="primary", width="stretch")
+        with st.sidebar:
+            st.link_button("Open Kite Login Page", login_url, type="primary", width="stretch")
 
         steps = st.empty()
         steps.markdown(

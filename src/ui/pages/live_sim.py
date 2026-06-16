@@ -65,37 +65,41 @@ lag drops to just the first-tick-of-next-bar latency (sub-second) — at the cos
             """
         )
 
-    c0, c1, c2 = st.columns(3)
-    with c0:
+    with st.sidebar:
+        st.html(
+            """
+            <div class="sidebar-panel-title">
+                <i class="fa-solid fa-stopwatch-20" aria-hidden="true"></i>
+                <div>
+                    <strong>Live Sim Controls</strong>
+                    <span>Timing scenarios</span>
+                </div>
+            </div>
+            """
+        )
         timeframe = st.selectbox(
             "Timeframe", sim.SUPPORTED_TIMEFRAMES,
             index=sim.SUPPORTED_TIMEFRAMES.index(sim.DEFAULT_TIMEFRAME), key="sim_timeframe",
             help="Match the timeframe you run live (it drives candle size + reconcile interval).",
         )
-    with c1:
         runs = st.slider("Scenarios", 50, 2000, 300, step=50, key="sim_runs",
                          help="Each scenario is one randomized trading day; every selected mode is checked on it.")
-    with c2:
         settle = st.slider("Settle seconds", 1.0, 5.0, 2.0, step=0.5, key="sim_settle",
                            help="socket_reconcile_settle_seconds — the wait in the default (non-instant) path.")
-
-    c3, c4 = st.columns(2)
-    with c3:
         seed = st.number_input("Seed", min_value=0, max_value=10_000, value=7, step=1, key="sim_seed")
-    with c4:
         wait_min = st.slider("Wait min (window gate)", 0, 60, 50, step=5, key="sim_wait_min",
                              help="wait_minutes_after_open — when the trade window opens.")
 
-    modes = st.multiselect(
-        "Execution modes to compare",
-        options=list(sim.ALL_MODES),
-        default=list(sim.ALL_MODES),
-        format_func=lambda m: _MODE_SHORT.get(m, m),
-        key="sim_modes",
-    )
+        modes = st.multiselect(
+            "Execution modes to compare",
+            options=list(sim.ALL_MODES),
+            default=list(sim.ALL_MODES),
+            format_func=lambda m: _MODE_SHORT.get(m, m),
+            key="sim_modes",
+        )
 
-    run = st.button("Run Live Execution Simulation", type="primary", key="sim_run",
-                    disabled=not modes)
+        run = st.button("Run Live Execution Simulation", type="primary", key="sim_run",
+                        disabled=not modes, width="stretch")
 
     state_key = "_live_sim_summary"
     sig_key = "_live_sim_sig"

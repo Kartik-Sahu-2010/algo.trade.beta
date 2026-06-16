@@ -29,12 +29,28 @@ def render() -> None:
     st.title("Strategy Configuration")
     st.caption("Review registered strategies and the parameters currently used by backtests.")
 
-    tab_details, tab_manager = st.tabs(["\uf1de  Strategy Details", "\uf085  Strategy Manager"])
+    with st.sidebar:
+        st.html(
+            """
+            <div class="sidebar-panel-title">
+                <i class="fa-solid fa-sliders" aria-hidden="true"></i>
+                <div>
+                    <strong>Strategy Controls</strong>
+                    <span>Details, registry</span>
+                </div>
+            </div>
+            """
+        )
+        view = st.radio(
+            "Strategy view",
+            ["Strategy Details", "Strategy Manager"],
+            label_visibility="collapsed",
+            key="strategy_page_view",
+        )
 
-    with tab_details:
+    if view == "Strategy Details":
         _render_strategy_details()
-
-    with tab_manager:
+    else:
         _render_strategy_manager()
 
 
@@ -79,7 +95,7 @@ def _selected_definition() -> StrategyDefinition:
 
     definition_by_key = {definition.key: definition for definition in definitions}
     selected_key = _saved_strategy_key(definition_by_key)
-    key = st.selectbox(
+    key = st.sidebar.selectbox(
         "Strategy",
         list(definition_by_key),
         index=list(definition_by_key).index(selected_key),
@@ -91,15 +107,14 @@ def _selected_definition() -> StrategyDefinition:
 
 def _render_strategy_manager() -> None:
     _section_title("Strategy Manager", "fa-plug-circle-plus")
-    refresh_col, note_col = st.columns([1, 3])
-    with refresh_col:
+    with st.sidebar:
+        st.divider()
         refresh = st.button(
             "\uf2f1  Refresh List",
             key="strategy_manager_refresh",
             type="primary",
             width="stretch",
         )
-    with note_col:
         st.caption("Scans `src/strategies` and reloads strategy modules when refreshed.")
 
     candidates = strategy_registry.discover_strategy_candidates(reload_modules=refresh)
@@ -132,8 +147,10 @@ def _render_strategy_manager() -> None:
     else:
         st.warning("No strategy classes were discovered in src/strategies.")
 
+    _render_candidate_sidebar_actions(candidates, registered_keys)
+
     for candidate in candidates:
-        _render_candidate_action(candidate, registered_keys)
+        _render_candidate_summary(candidate)
 
 
 def _candidate_table(candidates: list[StrategyCandidate]):
@@ -153,11 +170,11 @@ def _candidate_table(candidates: list[StrategyCandidate]):
     )
 
 
-def _render_candidate_action(candidate: StrategyCandidate, registered_keys: set[str]) -> None:
+def _render_candidate_summary(candidate: StrategyCandidate) -> None:
     status = "Registered" if candidate.is_registered else "Available"
     key = candidate.registered_key or candidate.key
     with st.container(border=True):
-        name_col, status_col, module_col, action_col = st.columns([2.2, 1.1, 3.0, 1.7])
+        name_col, status_col, module_col = st.columns([2.2, 1.1, 3.0])
         with name_col:
             st.markdown(f"**{candidate.name}**")
             st.caption(key)
@@ -167,18 +184,28 @@ def _render_candidate_action(candidate: StrategyCandidate, registered_keys: set[
         with module_col:
             st.markdown("**Class path**")
             st.caption(candidate.class_path)
-        with action_col:
-            if candidate.is_registered:
-                disabled = key == strategy_registry.DEFAULT_STRATEGY_KEY or len(registered_keys) <= 1
-                if st.button(
-                    "\uf2ed  Unregister",
-                    key=f"unregister_{key}",
-                    disabled=disabled,
-                    width="stretch",
-                ):
-                    _unregister_from_ui(key)
-            elif st.button("\uf067  Register", key=f"register_{candidate.key}", width="stretch"):
-                _register_from_ui(candidate.key)
+
+
+def _render_candidate_sidebar_actions(candidates: list[StrategyCandidate], registered_keys: set[str]) -> None:
+    if not candidates:
+        return
+    with st.sidebar:
+        st.markdown("##### Candidate Action")
+        candidate_by_key = {candidate.registered_key or candidate.key: candidate for candidate in candidates}
+        selected_key = st.selectbox(
+            "Strategy class",
+            list(candidate_by_key),
+            format_func=lambda key: candidate_by_key[key].name,
+            key="strategy_manager_action_key",
+        )
+        candidate = candidate_by_key[selected_key]
+        key = candidate.registered_key or candidate.key
+        if candidate.is_registered:
+            disabled = key == strategy_registry.DEFAULT_STRATEGY_KEY or len(registered_keys) <= 1
+            if st.button("\uf2ed  Unregister", key=f"unregister_{key}", disabled=disabled, width="stretch"):
+                _unregister_from_ui(key)
+        elif st.button("\uf067  Register", key=f"register_{candidate.key}", width="stretch"):
+            _register_from_ui(candidate.key)
 
 
 def _register_from_ui(key: str) -> None:

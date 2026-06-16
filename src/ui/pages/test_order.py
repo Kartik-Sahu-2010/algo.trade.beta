@@ -191,11 +191,23 @@ def render() -> None:
 
     settings = AppSettings()
     live_execution = LiveExecutionConfig()
-    exchange = st.selectbox("Exchange", ["NSE", "BSE"], index=0)
-    symbol = st.text_input("Symbol", value="RELIANCE").strip().upper()
-    st.text_input("Quantity", value="1", disabled=True, help="Manual test orders are hard-limited to one share.")
-    st.text_input("Order type", value="LIMIT", disabled=True)
-    product = st.text_input("Product", value=live_execution.order_product, disabled=True)
+    with st.sidebar:
+        st.html(
+            """
+            <div class="sidebar-panel-title">
+                <i class="fa-solid fa-vial" aria-hidden="true"></i>
+                <div>
+                    <strong>Test Order Controls</strong>
+                    <span>One-share probe</span>
+                </div>
+            </div>
+            """
+        )
+        exchange = st.selectbox("Exchange", ["NSE", "BSE"], index=0)
+        symbol = st.text_input("Symbol", value="RELIANCE").strip().upper()
+        st.text_input("Quantity", value="1", disabled=True, help="Manual test orders are hard-limited to one share.")
+        st.text_input("Order type", value="LIMIT", disabled=True)
+        product = st.text_input("Product", value=live_execution.order_product, disabled=True)
 
     notice = st.session_state.pop("manual_test_notice", "") if "manual_test_notice" in st.session_state else ""
     if notice:
@@ -247,7 +259,8 @@ def render() -> None:
     log_path = build_test_order_log_path(_LOG_BASE_DIR)
     text_log_path = build_test_order_text_log_path(_LOG_BASE_DIR)
 
-    with st.container(border=True):
+    with st.sidebar:
+        st.divider()
         st.markdown("**Preflight Log**")
         if st.button("Write read-only preflight log"):
             row = _base_log_row(test_id, exchange, symbol, state, ips)
@@ -255,7 +268,8 @@ def render() -> None:
             path = _log_event("PREFLIGHT", row)
             st.success(f"Preflight written to `{path}` and `{text_log_path}`")
 
-    with st.container(border=True):
+    with st.sidebar:
+        st.divider()
         st.markdown("**Buy Test**")
         buy_confirm = st.checkbox(
             f"Confirm BUY 1 {exchange}:{symbol}",
@@ -287,7 +301,8 @@ def render() -> None:
     except Exception:
         can_exit = False
 
-    with st.container(border=True):
+    with st.sidebar:
+        st.divider()
         st.markdown("**Exit Test**")
         exit_confirm = st.checkbox(
             f"Enable SELL 1 {exchange}:{symbol}",
