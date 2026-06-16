@@ -10,7 +10,8 @@ import pytz
 
 from config.settings import LiveExecutionConfig, StrategyConfig
 from src.core.enums import Side, SignalType, TradingMode
-from src.core.models import Signal
+from src.core.models import Signal, Trade
+from src.engine.live_models import LiveExecutionResult
 from src.engine.fake_order_client import FakeLiveOrderClient
 from src.engine.live_audit import LiveCsvAuditLogger
 from src.engine.live_candles import LiveInstrument
@@ -51,6 +52,13 @@ class BrokenStrategy(BaseStrategy):
         raise RuntimeError("strategy calculation failed")
 
 
+class PendingExitExecutor:
+    session_id = "RUNNERTEST"
+
+    def monitor_trade_until_exit(self, trade: Trade, instrument_token: int, timeout_seconds=None) -> LiveExecutionResult:
+        return LiveExecutionResult(status="EXIT_PENDING", reason="force exit pending", trade_id=trade.trade_id, trade=trade)
+
+
 def _strategy_cfg(**kwargs) -> StrategyConfig:
     defaults = dict(
         symbol="NIFTY26JUN25000CE",
@@ -81,6 +89,7 @@ def _live_cfg(tmp_path: Path) -> LiveExecutionConfig:
         entry_order_timeout_seconds=0.05,
         max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
+        software_exit_only=False,
     )
 
 
@@ -220,3 +229,34 @@ def test_live_strategy_runner_audits_no_signal_closed_candle(tmp_path):
     assert rows[-1]["reason"] == "Strategy returned no entry signal for processed closed candle"
     assert rows[-1]["strategy_state"]
     assert rows[-1]["position_size"] == "0"
+
+
+def test_live_strategy_runner_marks_error_and_halts_on_exit_pending(tmp_path):
+    cfg = _strategy_cfg()
+    live_cfg = _live_cfg(tmp_path)
+    audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+    runtime = LiveInstrumentRuntime(
+        instrument=LiveInstrument(111, cfg.symbol, "NFO", "CE"),
+        strategy_config=cfg,
+        strategy=CloseAboveStrategy(cfg, threshold=100.0),
+        executor=PendingExitExecutor(),
+    )
+    status_updates: list[dict[str, object]] = []
+    halted: list[bool] = []
+    runner = LiveStrategyRunner(
+        [runtime],
+        RiskManager(cfg),
+        audit,
+        live_cfg,
+        status_callback=status_updates.append,
+        halt_callback=lambda: halted.append(True),
+    )
+    trade = Trade(symbol=cfg.symbol)
+
+    runner._start_monitor_thread(runtime, trade)
+    assert runtime.monitor_thread is not None
+    runtime.monitor_thread.join(timeout=1)
+
+    assert halted == [True]
+    assert status_updates[-1]["status"] == "ERROR"
+    assert status_updates[-1]["last_strategy_event"] == "TRADE_EXIT_PENDING"

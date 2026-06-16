@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import csv
+import json
+from datetime import datetime
+
 import pandas as pd
 
 from src.ui.pages.live_monitor import (
@@ -7,8 +11,48 @@ from src.ui.pages.live_monitor import (
     _chart_refresh_boundary_seconds,
     _current_chart_refresh_slot,
     _filter_recent_chart_candles,
+    _kite_order_snapshot_paths,
     _live_trade_audit_to_chart_trades,
+    _write_kite_order_snapshot,
 )
+
+
+def test_write_kite_order_snapshot_creates_csv_and_json(tmp_path):
+    data = {
+        "ok": True,
+        "name": "Test User",
+        "equity_cash": 12345.0,
+        "raw_orders": [
+            {
+                "order_id": "K123",
+                "tradingsymbol": "NIFTY26JUN23900CE",
+                "status": "COMPLETE",
+                "order_timestamp": datetime(2026, 6, 16, 13, 22, 1),
+                "average_price": 59.95,
+            }
+        ],
+        "raw_positions": [
+            {"tradingsymbol": "NIFTY26JUN23900CE", "quantity": 0, "pnl": 1654.25}
+        ],
+        "raw_margins": {"equity": {"available": {"cash": 12345.0}}},
+    }
+
+    paths = _write_kite_order_snapshot(data, tmp_path)
+
+    expected_paths = _kite_order_snapshot_paths(tmp_path)
+    assert paths["orders_csv"] == expected_paths["orders_csv"]
+    assert paths["orders_csv"].exists()
+    assert paths["positions_csv"].exists()
+    assert paths["snapshot_json"].exists()
+
+    with paths["orders_csv"].open() as handle:
+        order_rows = list(csv.DictReader(handle))
+    assert order_rows[0]["order_id"] == "K123"
+    assert order_rows[0]["order_timestamp"] == "2026-06-16T13:22:01"
+
+    snapshot = json.loads(paths["snapshot_json"].read_text())
+    assert snapshot["orders_count"] == 1
+    assert snapshot["orders"][0]["average_price"] == 59.95
 
 
 def test_live_chart_filter_uses_current_ist_day_when_previous_days_zero():

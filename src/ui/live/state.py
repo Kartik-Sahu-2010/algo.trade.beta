@@ -40,6 +40,12 @@ def _valid_mode(raw: object) -> str:
         return TradingMode.PAPER.value
 
 
+def _software_stop_buffer(raw: object) -> float:
+    if raw is None or raw == "":
+        return -1.0
+    return -abs(float(raw))
+
+
 def init_live_form_defaults() -> None:
     if st.session_state.get("_live_db_loaded"):
         return
@@ -91,8 +97,11 @@ def init_live_form_defaults() -> None:
     set_default("live_exit_timeout_seconds", saved.get("exit_timeout_seconds"), cfg.exit_timeout_seconds, float)
     set_default("live_exit_retry_delay_seconds", saved.get("exit_retry_delay_seconds"), cfg.exit_retry_delay_seconds, float)
     set_default("live_tick_buffer_points", saved.get("tick_buffer_points"), cfg.tick_buffer_points, float)
+    set_default("live_software_stop_buffer_points", saved.get("software_stop_buffer_points"), cfg.software_stop_buffer_points, _software_stop_buffer)
     set_default("live_max_tick_age_seconds", saved.get("max_tick_age_seconds"), cfg.max_tick_age_seconds, float)
     set_default("live_audit_log_dir", saved.get("audit_log_dir"), cfg.audit_log_dir)
+    set_default("live_software_exit_only", saved.get("software_exit_only"), cfg.software_exit_only, bool)
+    set_default("live_place_gtt_stop_backup", saved.get("place_gtt_stop_backup"), cfg.place_gtt_stop_backup, bool)
     set_default("live_place_target_order", saved.get("place_target_order"), cfg.place_target_order, bool)
     set_default("live_place_protective_stop", saved.get("place_protective_stop"), cfg.place_protective_stop, bool)
     set_default("live_use_stop_market", saved.get("use_stop_market"), cfg.use_stop_market, bool)
@@ -115,6 +124,7 @@ def save_live_form_state(values: dict[str, object]) -> None:
 
 def live_state_values() -> dict[str, object]:
     asset_type = str(st.session_state.get("live_asset_type", "Stock / Index"))
+    software_stop_buffer = _software_stop_buffer(st.session_state.get("live_software_stop_buffer_points", -1.0))
     opt_underlying = str(st.session_state.get("live_opt_underlying", "NIFTY"))
     opt_strike = int(st.session_state.get("live_opt_strike", 0) or 0)
     opt_type = str(st.session_state.get("live_opt_type", "CE"))
@@ -162,8 +172,11 @@ def live_state_values() -> dict[str, object]:
         "exit_timeout_seconds": float(st.session_state.get("live_exit_timeout_seconds", 3.0) or 3.0),
         "exit_retry_delay_seconds": float(st.session_state.get("live_exit_retry_delay_seconds", 0.25) or 0.25),
         "tick_buffer_points": float(st.session_state.get("live_tick_buffer_points", 0.0) or 0.0),
+        "software_stop_buffer_points": software_stop_buffer,
         "max_tick_age_seconds": float(st.session_state.get("live_max_tick_age_seconds", 2.0) or 2.0),
         "audit_log_dir": str(st.session_state.get("live_audit_log_dir", "logs/live") or "logs/live"),
+        "software_exit_only": bool(st.session_state.get("live_software_exit_only", True)),
+        "place_gtt_stop_backup": bool(st.session_state.get("live_place_gtt_stop_backup", True)),
         "place_target_order": bool(st.session_state.get("live_place_target_order", True)),
         "place_protective_stop": bool(st.session_state.get("live_place_protective_stop", True)),
         "use_stop_market": bool(st.session_state.get("live_use_stop_market", True)),

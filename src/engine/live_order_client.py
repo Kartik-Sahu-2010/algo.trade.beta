@@ -32,6 +32,23 @@ class LiveOrderClient(Protocol):
     def get_orders(self) -> list[Any]:
         """Return the broker order book."""
 
+    def place_gtt(
+        self,
+        trigger_type: str,
+        symbol: str,
+        exchange: str,
+        trigger_values: list[float],
+        last_price: float,
+        orders: list[Mapping[str, Any]],
+    ) -> str:
+        """Place a GTT trigger and return its trigger id."""
+
+    def delete_gtt(self, trigger_id: str) -> Any:
+        """Delete an active GTT trigger."""
+
+    def get_gtt(self, trigger_id: str) -> Any:
+        """Fetch an individual GTT trigger."""
+
 
 class KiteOrderClient:
     """Kite Connect implementation of the live order client."""
@@ -156,6 +173,60 @@ class KiteOrderClient:
             logger.error("[KITE ORDER] order book lookup failed: {}", exc)
             return []
 
+    def place_gtt(
+        self,
+        trigger_type: str,
+        symbol: str,
+        exchange: str,
+        trigger_values: list[float],
+        last_price: float,
+        orders: list[Mapping[str, Any]],
+    ) -> str:
+        self._assert_order_allowed()
+        logger.info(
+            "[KITE GTT] place type={} {}:{} triggers={} last_price={} orders={}",
+            trigger_type,
+            exchange,
+            symbol,
+            trigger_values,
+            last_price,
+            orders,
+        )
+        if self.dry_run:
+            return f"DRYRUN-GTT-{symbol}"
+        try:
+            raw_response = self._kite.place_gtt(
+                trigger_type=trigger_type,
+                tradingsymbol=symbol,
+                exchange=exchange,
+                trigger_values=trigger_values,
+                last_price=last_price,
+                orders=orders,
+            )
+        except Exception as exc:
+            logger.error("[KITE GTT] placement failed: {}", exc)
+            raise BrokerError(f"Kite GTT placement failed: {exc}") from exc
+        trigger_id = self._extract_trigger_id(raw_response)
+        logger.info("[KITE GTT] placed trigger_id={}", trigger_id)
+        return trigger_id
+
+    def delete_gtt(self, trigger_id: str) -> Any:
+        self._assert_order_allowed()
+        if self.dry_run:
+            return {"trigger_id": trigger_id, "status": "deleted", "message": "dry_run delete"}
+        try:
+            return self._kite.delete_gtt(trigger_id)
+        except Exception as exc:
+            logger.error("[KITE GTT] delete failed trigger_id={}: {}", trigger_id, exc)
+            raise BrokerError(f"Kite GTT delete failed: {exc}") from exc
+
+    def get_gtt(self, trigger_id: str) -> Any:
+        try:
+            return self._kite.get_gtt(trigger_id)
+        except Exception as exc:
+            logger.error("[KITE GTT] lookup failed trigger_id={}: {}", trigger_id, exc)
+            return None
+
     def _assert_order_allowed(self) -> None:
         if self.dry_run:
             return
@@ -199,3 +270,13 @@ class KiteOrderClient:
             if isinstance(first, Mapping):
                 return str(first.get("order_id", first))
         return str(raw_order_id)
+
+    @staticmethod
+    def _extract_trigger_id(raw_response: Any) -> str:
+        if isinstance(raw_response, Mapping):
+            data = raw_response.get("data")
+            if isinstance(data, Mapping) and data.get("trigger_id") is not None:
+                return str(data.get("trigger_id"))
+            if raw_response.get("trigger_id") is not None:
+                return str(raw_response.get("trigger_id"))
+        return str(raw_response)

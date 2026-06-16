@@ -17,8 +17,11 @@ class LiveExecutionFormValues:
     exit_timeout_seconds: float
     exit_retry_delay_seconds: float
     tick_buffer_points: float
+    software_stop_buffer_points: float
     max_tick_age_seconds: float
     audit_log_dir: str
+    software_exit_only: bool
+    place_gtt_stop_backup: bool
     place_target_order: bool
     place_protective_stop: bool
     use_stop_market: bool

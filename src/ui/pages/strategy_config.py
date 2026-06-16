@@ -70,8 +70,8 @@ def _render_strategy_details() -> None:
         """
     )
 
-    tab_params, tab_rules, tab_logic, tab_extend = st.tabs(
-        ["\uf1de  Parameters", "\uf132  Rules", "\uf2f1  Logic", "\uf0ad  Extend"]
+    tab_params, tab_rules, tab_logic, tab_diagrams, tab_extend = st.tabs(
+        ["\uf1de  Parameters", "\uf132  Rules", "\uf2f1  Logic", "\uf542  Diagrams", "\uf0ad  Extend"]
     )
 
     with tab_params:
@@ -82,6 +82,9 @@ def _render_strategy_details() -> None:
 
     with tab_logic:
         _render_logic(details)
+
+    with tab_diagrams:
+        _render_strategy_diagrams(definition, config, details)
 
     with tab_extend:
         _render_extension_guide()
@@ -313,6 +316,163 @@ def _render_logic(details: StrategyDetails) -> None:
                 f'<span>{html.escape(state.description)}</span>'
                 '</div>'
             )
+
+
+def _render_strategy_diagrams(definition: StrategyDefinition, config: StrategyConfig, details: StrategyDetails) -> None:
+        _section_title("Strategy Diagrams", "fa-diagram-project")
+        st.caption(f"Visual map for {definition.name}. The execution diagram reflects the current live safety design: software OCO exits by default.")
+
+        state_tab, decision_tab, live_tab, audit_tab = st.tabs(
+                ["\uf542  State Machine", "\uf05b  Signal Decision", "\uf0e8  Live Execution", "\uf15c  Audit Evidence"]
+        )
+
+        with state_tab:
+                st.html(_state_machine_diagram(details))
+
+        with decision_tab:
+                st.html(_signal_decision_diagram(config))
+
+        with live_tab:
+                st.html(_live_execution_diagram(config))
+
+        with audit_tab:
+                st.html(_audit_evidence_diagram())
+
+
+def _diagram_css() -> str:
+        return """
+<style>
+.strategy-diagram { display:flex; flex-direction:column; gap:12px; margin:8px 0 16px 0; }
+.strategy-diagram-title { display:flex; align-items:center; gap:8px; font-size:0.94rem; font-weight:850; color:var(--text-color); }
+.strategy-diagram-row { display:flex; align-items:stretch; gap:10px; flex-wrap:wrap; }
+.strategy-node { flex:1 1 170px; min-width:160px; padding:10px 12px; border:1px solid color-mix(in srgb, var(--accent) 34%, transparent); border-left:4px solid var(--accent); border-radius:8px; background:color-mix(in srgb, var(--accent) 8%, var(--background-color)); }
+.strategy-node strong { display:block; color:var(--text-color); font-size:0.82rem; line-height:1.15; }
+.strategy-node span { display:block; margin-top:5px; color:color-mix(in srgb, var(--text-color) 68%, transparent); font-size:0.72rem; font-weight:620; line-height:1.25; }
+.strategy-arrow { align-self:center; color:color-mix(in srgb, var(--text-color) 48%, transparent); font-weight:900; font-size:1.05rem; padding:0 2px; }
+.strategy-diagram-band { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+.strategy-note { padding:9px 11px; border:1px dashed color-mix(in srgb, var(--text-color) 18%, transparent); border-radius:8px; color:color-mix(in srgb, var(--text-color) 70%, transparent); font-size:0.75rem; font-weight:650; line-height:1.25; }
+@media (max-width: 900px) { .strategy-diagram-band { grid-template-columns:1fr; } .strategy-arrow { display:none; } }
+</style>
+"""
+
+
+def _node(title: str, body: str, color: str = "#0d6efd") -> str:
+        return (
+                f'<div class="strategy-node" style="--accent:{html.escape(color)}">'
+                f'<strong>{html.escape(title)}</strong>'
+                f'<span>{html.escape(body)}</span>'
+                '</div>'
+        )
+
+
+def _arrow(label: str = "→") -> str:
+        return f'<div class="strategy-arrow">{html.escape(label)}</div>'
+
+
+def _state_machine_diagram(details: StrategyDetails) -> str:
+        state_nodes = "".join(
+                _node(state.name, state.description, state.color)
+                + (_arrow() if index < len(details.states) - 1 else "")
+                for index, state in enumerate(details.states)
+        )
+        if not state_nodes:
+                state_nodes = (
+                        _node("IDLE", "Wait for trend and clean candle", "#6c757d")
+                        + _arrow()
+                        + _node("SETUP", "Track pullback and breakout", "#fd7e14")
+                        + _arrow()
+                        + _node("SIGNAL", "Emit entry when rules align", "#28a745")
+                )
+        reset_rules = "".join(_node(f"Reset {idx + 1}", item, "#dc3545") for idx, item in enumerate(details.reset_rules[:6]))
+        return f"""
+{_diagram_css()}
+<div class="strategy-diagram">
+    <div class="strategy-diagram-title"><i class="fa-solid fa-diagram-project"></i> State machine</div>
+    <div class="strategy-diagram-row">{state_nodes}</div>
+    <div class="strategy-diagram-title"><i class="fa-solid fa-rotate-left"></i> Reset conditions</div>
+    <div class="strategy-diagram-band">{reset_rules}</div>
+</div>
+"""
+
+
+def _signal_decision_diagram(config: StrategyConfig) -> str:
+        trade_start_minute = config.session_start_minute + config.wait_minutes_after_open
+        trade_start = f"{config.session_start_hour + trade_start_minute // 60:02d}:{trade_start_minute % 60:02d}"
+        force_exit = f"{config.force_exit_hour:02d}:{config.force_exit_minute:02d}"
+        return f"""
+{_diagram_css()}
+<div class="strategy-diagram">
+    <div class="strategy-diagram-title"><i class="fa-solid fa-filter-circle-dollar"></i> Entry decision pipeline</div>
+    <div class="strategy-diagram-row">
+        {_node("Closed candle", f"{html.escape(config.timeframe)} candle is complete in {html.escape(config.timezone)}", "#6c757d")}
+        {_arrow()}
+        {_node("Daily-reset EMAs", f"EMA{config.fast_ema_length} and EMA{config.slow_ema_length} reset each trading day", "#0d6efd")}
+        {_arrow()}
+        {_node("Trade window", f"Allowed from {trade_start} until {force_exit}", "#6f42c1")}
+        {_arrow()}
+        {_node("Trend + pullback", "Uptrend, clean candle, valid pullback, and breakout above pullback high", "#fd7e14")}
+        {_arrow()}
+        {_node("BUY signal", f"Entry close, stop setup low, target = risk × {config.risk_reward}", "#28a745")}
+    </div>
+    <div class="strategy-diagram-band">
+        {_node("No lookahead", "Only candles up to current_idx are used. The signal candle is already closed.", "#20c997")}
+        {_node("Risk reference", "Risk = entry - setup_low. If risk <= 0, the signal is skipped.", "#dc3545")}
+    </div>
+</div>
+"""
+
+
+def _live_execution_diagram(config: StrategyConfig) -> str:
+        return f"""
+{_diagram_css()}
+<div class="strategy-diagram">
+    <div class="strategy-diagram-title"><i class="fa-solid fa-route"></i> Live execution with software OCO</div>
+    <div class="strategy-diagram-row">
+        {_node("BUY signal", "Strategy emits a closed-candle entry signal", "#0d6efd")}
+        {_arrow()}
+        {_node("Entry gate", "Fresh best ask must be inside entry cap", "#6f42c1")}
+        {_arrow()}
+        {_node("BUY LIMIT", "Rounded down to tick size so Kite accepts it and cap is respected", "#28a745")}
+        {_arrow()}
+        {_node("Active trade", "No target and stop are placed together in Kite", "#fd7e14")}
+    </div>
+    <div class="strategy-diagram-row">
+        {_node("Software monitor", "Worker watches target, stop, and force-exit time", "#20c997")}
+        {_arrow()}
+        {_node("First trigger wins", "Target OR stop OR force-exit chooses the exit reason", "#0d6efd")}
+        {_arrow()}
+        {_node("ONE SELL", "Place exactly one protected sell order; never rest target and stop together", "#dc3545")}
+        {_arrow()}
+        {_node("Close + audit", "Clear active trade, record PnL, order book, and broker position snapshot", "#28a745")}
+    </div>
+    <div class="strategy-diagram-band">
+        {_node("Pending exit guard", "If an exit sell stays open, cancel/re-check before retrying or switching exit side.", "#dc3545")}
+        {_node("Force exit", f"At/after {config.force_exit_hour:02d}:{config.force_exit_minute:02d}, worker sends one protected square-off sell.", "#6c757d")}
+    </div>
+</div>
+"""
+
+
+def _audit_evidence_diagram() -> str:
+        return f"""
+{_diagram_css()}
+<div class="strategy-diagram">
+    <div class="strategy-diagram-title"><i class="fa-solid fa-file-shield"></i> Investigation evidence map</div>
+    <div class="strategy-diagram-row">
+        {_node("candle_audit", "Closed candle, source, OHLC, volume, EMAs, reconcile timestamp", "#6c757d")}
+        {_arrow()}
+        {_node("trade_audit", "NO_SIGNAL, SIGNAL, ENTRY_FILLED, TARGET_HIT, STOP_HIT, FORCE_EXIT", "#0d6efd")}
+        {_arrow()}
+        {_node("order_audit", "Normalized order request/snapshot: role, id, status, qty, prices", "#fd7e14")}
+        {_arrow()}
+        {_node("broker_audit", "Kite order book and positions around each order event", "#28a745")}
+    </div>
+    <div class="strategy-diagram-band">
+        {_node("failure_audit", "Structured severity, reason, exception, and recovery action.", "#dc3545")}
+        {_node("worker files", "status.json, config.json, worker.log, candles.csv, ticks.csv reconstruct the session.", "#20c997")}
+    </div>
+</div>
+"""
 
 
 def _render_extension_guide() -> None:

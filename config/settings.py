@@ -107,15 +107,32 @@ class LiveExecutionConfig(BaseSettings):
     exit_timeout_seconds: float = Field(default=3.0, gt=0)
     exit_retry_delay_seconds: float = Field(default=0.25, ge=0.05, le=2.0)
     tick_buffer_points: float = Field(default=0.0, ge=0)
+    software_stop_buffer_points: float = Field(
+        default=-1.0,
+        ge=-100,
+        le=0,
+        description="In software-stop mode, place the replacement sell limit at stop_loss plus this buffer.",
+    )
     max_tick_age_seconds: float = Field(default=2.0, gt=0)
     audit_log_dir: str = Field(default="logs/live")
     order_variety: str = Field(default="regular")
     order_product: str = Field(default="MIS")
     order_validity: str = Field(default="DAY")
     market_protection_percent: float = Field(default=2.0, ge=0, le=100)
+    software_exit_only: bool = Field(
+        default=True,
+        description="Monitor target/stop in software and place exactly one broker exit order when a level is hit.",
+    )
+    place_gtt_stop_backup: bool = Field(default=True)
     place_target_order: bool = Field(default=True)
     place_protective_stop: bool = Field(default=True)
     use_stop_market: bool = Field(default=True)
+
+    @field_validator("software_stop_buffer_points", mode="before")
+    @classmethod
+    def software_stop_buffer_must_be_negative(cls, value) -> float:
+        buffer_value = float(-1.0 if value is None or value == "" else value)
+        return -abs(buffer_value)
 
 
 # Singleton instances — import from here in all modules

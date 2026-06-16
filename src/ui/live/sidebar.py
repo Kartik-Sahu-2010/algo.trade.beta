@@ -535,6 +535,16 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             on_change=persist_current_live_state,
             help="Extra limit-order cushion after price is inside the entry cap. It never increases price above the cap.",
         )
+        software_stop_buffer = st.number_input(
+            "Software stop buffer pts",
+            min_value=-100.0,
+            max_value=0.0,
+            step=0.25,
+            key="live_software_stop_buffer_points",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+            help="When software exits are ON, trigger near the stop and replace the target with a sell limit at stop loss plus this negative buffer.",
+        )
         max_tick_age = st.number_input(
             "Stale quote limit sec",
             min_value=0.1,
@@ -551,6 +561,21 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             on_change=persist_current_live_state,
         )
 
+        software_exit_only = st.checkbox(
+            "Software OCO exits",
+            key="live_software_exit_only",
+            disabled=disabled,
+            on_change=persist_current_live_state,
+            help="Monitor both target and stop in the worker, then place exactly one broker sell order when either level is hit. Prevents two independent Kite sell orders.",
+        )
+        place_gtt_stop_backup = st.checkbox(
+            "GTT stop backup",
+            key="live_place_gtt_stop_backup",
+            disabled=disabled or not software_exit_only,
+            on_change=persist_current_live_state,
+            help="After entry fill, place a single-leg GTT stop backup so broker-side stop protection remains if the worker disconnects.",
+        )
+
         target_col, stop_col = st.columns(2)
         with target_col:
             place_target = st.checkbox(
@@ -563,13 +588,13 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             place_stop = st.checkbox(
                 "Protective stop",
                 key="live_place_protective_stop",
-                disabled=disabled,
+                disabled=disabled or software_exit_only,
                 on_change=persist_current_live_state,
             )
         use_stop_market = st.checkbox(
             "Use SL-M stop",
             key="live_use_stop_market",
-            disabled=disabled or not place_stop,
+            disabled=disabled or software_exit_only or not place_stop,
             on_change=persist_current_live_state,
         )
 
@@ -582,10 +607,13 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
         exit_timeout_seconds=float(exit_timeout),
         exit_retry_delay_seconds=float(exit_retry_delay),
         tick_buffer_points=float(tick_buffer),
+        software_stop_buffer_points=float(software_stop_buffer),
         max_tick_age_seconds=float(max_tick_age),
         audit_log_dir=audit_log_dir,
+        software_exit_only=bool(software_exit_only),
+        place_gtt_stop_backup=bool(place_gtt_stop_backup) if software_exit_only else False,
         place_target_order=bool(place_target),
-        place_protective_stop=bool(place_stop),
+        place_protective_stop=False if software_exit_only else bool(place_stop),
         use_stop_market=bool(use_stop_market),
     )
 

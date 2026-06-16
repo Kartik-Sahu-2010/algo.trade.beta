@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 from src.core.enums import Side
 from src.engine.live_models import OrderRequest, OrderSnapshot
@@ -13,9 +13,12 @@ class FakeLiveOrderClient:
 
     def __init__(self) -> None:
         self.orders: dict[str, OrderSnapshot] = {}
+        self.gtts: dict[str, dict[str, Any]] = {}
+        self.deleted_gtt_ids: list[str] = []
         self.requests: list[OrderRequest] = []
         self.cancelled_order_ids: list[str] = []
         self._counter = 0
+        self._gtt_counter = 0
 
     def place_order(self, request: OrderRequest) -> OrderSnapshot:
         self._counter += 1
@@ -27,7 +30,7 @@ class FakeLiveOrderClient:
         pending_quantity = request.quantity
         average_price = 0.0
 
-        if request.side == Side.BUY or request.order_type == "MARKET":
+        if request.side == Side.BUY or request.order_type == "MARKET" or (request.side == Side.SELL and request.tag and request.tag.endswith("EXT")):
             status = "COMPLETE"
             filled_quantity = request.quantity
             pending_quantity = 0
@@ -68,6 +71,41 @@ class FakeLiveOrderClient:
 
     def get_orders(self) -> list[dict[str, object]]:
         return [snapshot.raw or {"order_id": snapshot.order_id, "status": snapshot.status} for snapshot in self.orders.values()]
+
+    def place_gtt(
+        self,
+        trigger_type: str,
+        symbol: str,
+        exchange: str,
+        trigger_values: list[float],
+        last_price: float,
+        orders: list[Mapping[str, Any]],
+    ) -> str:
+        self._gtt_counter += 1
+        trigger_id = f"GTT-{self._gtt_counter:06d}"
+        self.gtts[trigger_id] = {
+            "id": trigger_id,
+            "type": trigger_type,
+            "status": "active",
+            "condition": {
+                "exchange": exchange,
+                "tradingsymbol": symbol,
+                "trigger_values": list(trigger_values),
+                "last_price": last_price,
+            },
+            "orders": [dict(order) for order in orders],
+        }
+        return trigger_id
+
+    def delete_gtt(self, trigger_id: str) -> dict[str, object]:
+        self.deleted_gtt_ids.append(str(trigger_id))
+        trigger = self.gtts.get(str(trigger_id))
+        if trigger is not None:
+            trigger["status"] = "deleted"
+        return {"trigger_id": str(trigger_id), "status": "deleted"}
+
+    def get_gtt(self, trigger_id: str) -> Optional[dict[str, Any]]:
+        return self.gtts.get(str(trigger_id))
 
     def complete_order(self, order_id: str, average_price: Optional[float] = None) -> OrderSnapshot:
         snapshot = self.orders[order_id]

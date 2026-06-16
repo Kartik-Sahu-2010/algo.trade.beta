@@ -48,6 +48,7 @@ class RiskManager:
         self._check_no_duplicate_trade(open_trade_count)
         self._check_daily_trade_limit(current_date)
         self._check_daily_loss_limit(current_date)
+        self._check_quantity_limit()
         self._check_capital_per_trade(signal)
         logger.debug(
             "Risk check passed  symbol={}  entry={:.2f}  sl={:.2f}  tgt={:.2f}",
@@ -136,4 +137,10 @@ class RiskManager:
         if capital_needed > self.cfg.max_capital_per_trade:
             raise RiskViolationError(
                 f"Capital required {capital_needed:.2f} > max {self.cfg.max_capital_per_trade:.2f}"
+            )
+
+    def _check_quantity_limit(self) -> None:
+        if self.cfg.quantity > self.cfg.max_quantity:
+            raise RiskViolationError(
+                f"Quantity {self.cfg.quantity} > max_quantity {self.cfg.max_quantity}"
             )

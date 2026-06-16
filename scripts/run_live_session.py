@@ -14,8 +14,8 @@ import sys
 import time
 from datetime import date, datetime
 from pathlib import Path
-from queue import Empty, Full, Queue
-from threading import Event, Lock
+from queue import Full, Queue
+from threading import Event
 from typing import Any
 
 import pandas as pd
@@ -38,7 +38,15 @@ from src.engine.live_candles import (
 )
 from src.engine.fake_order_client import FakeLiveOrderClient
 from src.engine.live_execution import LatestTickStore, LiveSignalExecutor
-from src.engine.live_io import QueuedCsvAppendWriter, QueuedCsvSnapshotWriter, QueuedJsonSnapshotWriter
+from src.engine.live.worker_io import (
+    CandleSnapshotWriter,
+    StatusWriter,
+    TickCsvWriter,
+    candle_period,
+    drain_socket_candle_queue,
+    merge_candle_rows,
+    sorted_candle_rows,
+)
 from src.engine.live_models import MarketTick
 from src.engine.live_order_client import KiteOrderClient
 from src.engine.live_strategy_runner import LiveInstrumentRuntime, LiveStrategyRunner
@@ -46,144 +54,6 @@ from src.engine.risk_manager import RiskManager
 from src.strategies.registry import create_strategy
 
 logger = get_logger(__name__)
-
-class StatusWriter:
-    def __init__(self, status_path: Path, session_id: str, mode: TradingMode) -> None:
-        self.status_path = status_path
-        self.session_id = session_id
-        self.mode = mode
-        self._lock = Lock()
-        self._writer = QueuedJsonSnapshotWriter(status_path, name="live-status-writer")
-        self._last_tick_status_write_at = 0.0
-        self._state: dict[str, Any] = {
-            "session_id": session_id,
-            "mode": mode.value,
-            "status": "STARTING",
-            "started_at": ist_now().isoformat(),
-            "updated_at": ist_now().isoformat(),
-            "pid": os.getpid(),
-            "subscribed_tokens": [],
-            "symbols": [],
-            "tick_count": 0,
-            "last_tick_at": "",
-            "candle_count": 0,
-            "last_candle_at": "",
-            "last_reconcile_at": "",
-            "message": "Starting live worker",
-        }
-
-    def update(self, **updates: Any) -> None:
-        with self._lock:
-            self._state.update(updates)
-            self._state["updated_at"] = ist_now().isoformat()
-            snapshot = dict(self._state)
-        self._writer.write(snapshot)
-
-    def current_status(self) -> str:
-        with self._lock:
-            return str(self._state.get("status", ""))
-
-    def increment_tick(self, tick_time: str) -> None:
-        with self._lock:
-            tick_count = int(self._state.get("tick_count", 0)) + 1
-            self._state.update(
-                {
-                    "tick_count": tick_count,
-                    "last_tick_at": tick_time,
-                    "status": "RUNNING",
-                    "updated_at": ist_now().isoformat(),
-                }
-            )
-            current_time = time.monotonic()
-            if current_time - self._last_tick_status_write_at < 1.0:
-                return
-            self._last_tick_status_write_at = current_time
-            snapshot = dict(self._state)
-        self._writer.write(snapshot)
-
-    def close(self) -> None:
-        self._writer.close()
-
-
-class TickCsvWriter:
-    columns = ["event_time", "instrument_token", "symbol", "last_price", "best_bid", "best_ask", "volume"]
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._writer = QueuedCsvAppendWriter(path, self.columns, name="live-tick-csv-writer")
-
-    def write(self, row: dict[str, Any]) -> None:
-        self._writer.write(row)
-
-    def close(self) -> None:
-        self._writer.close()
-
-
-class CandleSnapshotWriter:
-    columns = [
-        "reconcile_time",
-        "source",
-        "instrument_token",
-        "symbol",
-        "timestamp",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "oi",
-    ]
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self._writer = QueuedCsvSnapshotWriter(path, self.columns, name="live-candle-snapshot-writer")
-
-    def write_snapshot(self, rows: list[dict[str, Any]]) -> None:
-        self._writer.write_snapshot(rows)
-
-    def close(self) -> None:
-        self._writer.close()
-
-
-def _candle_key(row: dict[str, Any]) -> tuple[int, str]:
-    return int(row.get("instrument_token") or 0), str(row.get("timestamp") or "")
-
-
-def _merge_candle_rows(
-    rows_by_key: dict[tuple[int, str], dict[str, Any]],
-    rows: list[dict[str, Any]],
-    *,
-    replace_historical: bool,
-) -> None:
-    for row in rows:
-        key = _candle_key(row)
-        if key[0] <= 0 or not key[1]:
-            continue
-        existing = rows_by_key.get(key)
-        if not replace_historical and existing and existing.get("source") == "KITE_HISTORICAL_RECONCILE":
-            continue
-        rows_by_key[key] = dict(row)
-
-
-def _sorted_candle_rows(rows_by_key: dict[tuple[int, str], dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(rows_by_key.values(), key=lambda row: (str(row.get("symbol", "")), str(row.get("timestamp", ""))))
-
-
-def _candle_period(rows: list[dict[str, Any]]) -> tuple[str, str]:
-    timestamps = [str(row.get("timestamp", "")) for row in rows if row.get("timestamp")]
-    if not timestamps:
-        return "", ""
-    return min(timestamps), max(timestamps)
-
-
-def _drain_socket_candle_queue(queue: Queue[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    while True:
-        try:
-            rows.append(queue.get_nowait())
-        except Empty:
-            return rows
-
 
 def _close_worker_io(
     status: StatusWriter,
@@ -235,7 +105,7 @@ def _log_worker_config_summary(config: dict[str, Any], mode: TradingMode, sessio
         execution.get("audit_log_dir"),
     )
     logger.debug(
-        "Live worker execution config session_id={} entry_bandwidth={} entry_wait={} order_poll={} entry_order_timeout={} exit_timeout={} tick_watchdog_ms={} max_tick_age={} target_order={} protective_stop={} stop_market={}",
+        "Live worker execution config session_id={} entry_bandwidth={} entry_wait={} order_poll={} entry_order_timeout={} exit_timeout={} tick_watchdog_ms={} max_tick_age={} software_exit_only={} target_order={} protective_stop={} stop_market={}",
         session_id,
         execution.get("entry_bandwidth_points"),
         execution.get("entry_wait_timeout_seconds"),
@@ -244,6 +114,7 @@ def _log_worker_config_summary(config: dict[str, Any], mode: TradingMode, sessio
         execution.get("exit_timeout_seconds"),
         execution.get("price_check_interval_ms"),
         execution.get("max_tick_age_seconds"),
+        execution.get("software_exit_only"),
         execution.get("place_target_order"),
         execution.get("place_protective_stop"),
         execution.get("use_stop_market"),
@@ -447,6 +318,7 @@ def _position_summary(positions: list[dict[str, Any]]) -> str:
 
 def _live_execution_config(config: dict[str, Any]) -> LiveExecutionConfig:
     execution = config.get("execution", {})
+    raw_software_stop_buffer = float(execution.get("software_stop_buffer_points", -1.0))
     return LiveExecutionConfig(
         entry_bandwidth_points=float(execution.get("entry_bandwidth_points", 1.5)),
         max_entry_slippage_risk_fraction=float(execution.get("max_entry_slippage_risk_fraction", 0.25)),
@@ -457,9 +329,12 @@ def _live_execution_config(config: dict[str, Any]) -> LiveExecutionConfig:
         exit_timeout_seconds=float(execution.get("exit_timeout_seconds", 3.0)),
         exit_retry_delay_seconds=float(execution.get("exit_retry_delay_seconds", 0.25)),
         tick_buffer_points=float(execution.get("tick_buffer_points", 0.0)),
+        software_stop_buffer_points=-abs(raw_software_stop_buffer),
         max_tick_age_seconds=float(execution.get("max_tick_age_seconds", 2.0)),
         audit_log_dir=str(execution.get("audit_log_dir", "logs/live")),
         market_protection_percent=float(execution.get("market_protection_percent", 2.0)),
+        software_exit_only=bool(execution.get("software_exit_only", True)),
+        place_gtt_stop_backup=bool(execution.get("place_gtt_stop_backup", True)),
         place_target_order=bool(execution.get("place_target_order", True)),
         place_protective_stop=bool(execution.get("place_protective_stop", True)),
         use_stop_market=bool(execution.get("use_stop_market", True)),
@@ -477,6 +352,8 @@ def _build_strategy_runner(
     live_config: LiveExecutionConfig,
     session_id: str,
     status: StatusWriter,
+    halt_callback: Any | None = None,
+    order_state_path: Path | None = None,
 ) -> LiveStrategyRunner:
     risk_config = _strategy_config_for_instrument(config, subscriptions[0], mode)
     risk = RiskManager(risk_config)
@@ -502,6 +379,7 @@ def _build_strategy_runner(
             audit,
             session_id=session_id,
             tick_size=instrument.tick_size,
+            state_path=order_state_path,
         )
         runtimes.append(
             LiveInstrumentRuntime(
@@ -518,6 +396,7 @@ def _build_strategy_runner(
         audit,
         live_config,
         status_callback=lambda updates: status.update(**updates),
+        halt_callback=halt_callback,
     )
 
 
@@ -703,6 +582,7 @@ def run_worker(args: argparse.Namespace) -> int:
     socket_candle_queue: Queue[dict[str, Any]] = Queue(maxsize=1000)
     candle_rows_by_key: dict[tuple[int, str], dict[str, Any]] = {}
     initial_reconcile_done = False
+    stop_event = Event()
     strategy_runner = _build_strategy_runner(
         kite,
         app_settings,
@@ -714,6 +594,8 @@ def run_worker(args: argparse.Namespace) -> int:
         live_config,
         args.session_id,
         status,
+        halt_callback=stop_event.set,
+        order_state_path=Path(args.status_path).with_name("order_state.json"),
     )
     status.update(
         status="CONNECTING",
@@ -726,7 +608,6 @@ def run_worker(args: argparse.Namespace) -> int:
         message="Connecting KiteTicker",
     )
 
-    stop_event = Event()
     ticker = KiteTicker(kite_settings.api_key, kite_settings.access_token)
 
     def stop_worker(signum=None, frame=None) -> None:
@@ -884,9 +765,9 @@ def run_worker(args: argparse.Namespace) -> int:
                         interval,
                         lookback_days=candle_lookback_days,
                     )
-                    _merge_candle_rows(candle_rows_by_key, result.rows, replace_historical=True)
-                    snapshot_rows = _sorted_candle_rows(candle_rows_by_key)
-                    first_candle_at, last_candle_at = _candle_period(snapshot_rows)
+                    merge_candle_rows(candle_rows_by_key, result.rows, replace_historical=True)
+                    snapshot_rows = sorted_candle_rows(candle_rows_by_key)
+                    first_candle_at, last_candle_at = candle_period(snapshot_rows)
                     candle_writer.write_snapshot(snapshot_rows)
                     execution_results = strategy_runner.process_snapshot(snapshot_rows, result.reconcile_time)
                     initial_reconcile_done = True
@@ -924,12 +805,12 @@ def run_worker(args: argparse.Namespace) -> int:
                     )
                 next_reconcile_at = current_time + reconcile_interval
 
-            socket_rows = _drain_socket_candle_queue(socket_candle_queue)
+            socket_rows = drain_socket_candle_queue(socket_candle_queue)
             if socket_rows:
-                _merge_candle_rows(candle_rows_by_key, socket_rows, replace_historical=False)
-                snapshot_rows = _sorted_candle_rows(candle_rows_by_key)
-                first_candle_at, last_candle_at = _candle_period(snapshot_rows)
-                socket_first_at, socket_last_at = _candle_period(socket_rows)
+                merge_candle_rows(candle_rows_by_key, socket_rows, replace_historical=False)
+                snapshot_rows = sorted_candle_rows(candle_rows_by_key)
+                first_candle_at, last_candle_at = candle_period(snapshot_rows)
+                socket_first_at, socket_last_at = candle_period(socket_rows)
                 candle_writer.write_snapshot(snapshot_rows)
                 # Default (execute_instant=False): execution runs ONLY on official Kite reconciled
                 # candles so live entries match the backtest. A socket-built candle (tick-derived

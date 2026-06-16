@@ -4,17 +4,15 @@ LIVE mode has multiple safety gates — all must pass before any order is placed
 """
 from __future__ import annotations
 
+import csv
 import os
 import json
-import signal
-import shutil
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from html import escape
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
@@ -27,21 +25,24 @@ from src.engine.live_candles import reconcile_interval_seconds
 from src.engine.live_session import (
     LiveWorkerState,
     is_process_running,
-    load_worker_state,
-    mark_worker_stopped,
-    save_worker_state,
-    stale_state_as_stopped,
 )
 from src.indicators.daily_reset_ema import add_daily_reset_emas
 from src.ui.backtest.data import resolve_nfo_token, resolve_nfo_tradingsymbol
 from src.ui.components.charts import build_candlestick_chart, render_lightweight_chart
 from src.ui.live.models import LiveExecutionFormValues, LiveMonitorFormValues
 from src.ui.live.sidebar import render_sidebar
+from src.ui.live.worker_control import (
+    load_effective_worker_state,
+    read_worker_status,
+    start_worker,
+    stop_worker,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 logger = get_logger(__name__)
 
 _LIVE_WARNING = "LIVE can place real Kite orders. Confirm Paper results, quantity, risk limits, margin, and stops before starting the worker."
+_KITE_ORDER_LOG_DIR = Path("logs/kite_orders")
 
 
 def _kite_credentials() -> tuple[str, str]:
@@ -81,11 +82,85 @@ def _fetch_kite_summary(api_key: str, access_token: str) -> dict:
             "name": profile.get("user_name", ""),
             "open_positions": open_pos,
             "orders": today_ord,
+            "raw_orders": orders,
             "equity_cash": equity_avail,
             "raw_positions": positions,
+            "raw_margins": margins,
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def _kite_order_snapshot_paths(base_dir: Path = _KITE_ORDER_LOG_DIR, trading_day: date | None = None) -> dict[str, Path]:
+    day = trading_day or date.today()
+    day_dir = base_dir / day.isoformat()
+    return {
+        "day_dir": day_dir,
+        "orders_csv": day_dir / f"kite_orders_{day.isoformat()}.csv",
+        "positions_csv": day_dir / f"kite_positions_{day.isoformat()}.csv",
+        "snapshot_json": day_dir / f"kite_order_snapshot_{day.isoformat()}.json",
+    }
+
+
+def _write_kite_order_snapshot(data: dict[str, Any], base_dir: Path = _KITE_ORDER_LOG_DIR) -> dict[str, Path]:
+    captured_at = datetime.now().astimezone().isoformat()
+    paths = _kite_order_snapshot_paths(base_dir)
+    paths["day_dir"].mkdir(parents=True, exist_ok=True)
+    orders = list(data.get("raw_orders") or data.get("orders") or [])
+    positions = list(data.get("raw_positions") or [])
+    payload = {
+        "captured_at": captured_at,
+        "account_name": data.get("name", ""),
+        "equity_cash": data.get("equity_cash", ""),
+        "orders_count": len(orders),
+        "open_positions_count": len([item for item in positions if int(item.get("quantity") or 0) != 0]),
+        "orders": orders,
+        "positions": positions,
+        "margins": data.get("raw_margins", {}),
+    }
+    paths["snapshot_json"].write_text(json.dumps(_json_safe(payload), indent=2, sort_keys=True) + "\n")
+    _write_dict_rows_csv(paths["orders_csv"], orders, extra={"captured_at": captured_at})
+    _write_dict_rows_csv(paths["positions_csv"], positions, extra={"captured_at": captured_at})
+    return paths
+
+
+def _write_dict_rows_csv(path: Path, rows: list[dict[str, Any]], extra: dict[str, Any] | None = None) -> None:
+    extra = extra or {}
+    prepared: list[dict[str, Any]] = []
+    fieldnames: list[str] = list(extra.keys())
+    for row in rows:
+        prepared_row = {**extra, **{key: _csv_safe(value) for key, value in dict(row).items()}}
+        prepared.append(prepared_row)
+        for key in prepared_row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+    if not fieldnames:
+        fieldnames = list(extra.keys()) or ["captured_at"]
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for row in prepared:
+            writer.writerow(row)
+
+
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict) or isinstance(value, list):
+        return json.dumps(_json_safe(value), sort_keys=True, separators=(",", ":"))
+    if value is None:
+        return ""
+    return value
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _run_live_mock(values: LiveMonitorFormValues, scenario: str, audit_dir: str) -> dict[str, Any]:
@@ -175,179 +250,6 @@ def _latest_audit_day(audit_dir: str) -> Path | None:
     return day_dirs[0] if day_dirs else None
 
 
-def _json_default(value: Any) -> str:
-    if hasattr(value, "isoformat"):
-        return value.isoformat()
-    if hasattr(value, "value"):
-        return str(value.value)
-    return str(value)
-
-
-def _worker_root(session_id: str) -> Path:
-    return _REPO_ROOT / "data" / "live_sessions" / date.today().isoformat() / session_id
-
-
-def _worker_config_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
-    common = values.common
-    execution = values.execution
-    chart = values.chart
-    return {
-        "mode": values.mode.value,
-        "common": {
-            "strategy_key": common.strategy_key,
-            "asset_type": common.asset_type,
-            "symbol": common.symbol,
-            "exchange": common.exchange,
-            "timeframe": common.timeframe,
-            "opt_underlying": common.opt_underlying,
-            "opt_expiry": common.opt_expiry,
-            "opt_strike": common.opt_strike,
-            "opt_type": common.opt_type,
-            "fast_ema": common.fast_ema,
-            "slow_ema": common.slow_ema,
-            "rr": common.rr,
-            "from_date": common.from_date,
-            "to_date": common.to_date,
-            "wait_min": common.wait_min,
-            "force_exit_h": common.force_exit_h,
-            "force_exit_m": common.force_exit_m,
-            "qty": common.qty,
-            "effective_qty": common.effective_qty,
-            "max_trades": common.max_trades,
-            "max_daily_loss": common.max_daily_loss,
-            "max_capital": common.max_capital,
-            "fill_policy": common.fill_policy,
-            "data_source": common.data_source,
-            "csv_path": common.csv_path,
-        },
-        "execution": {
-            "entry_bandwidth_points": execution.entry_bandwidth_points,
-            "max_entry_slippage_risk_fraction": execution.max_entry_slippage_risk_fraction,
-            "entry_wait_timeout_seconds": execution.entry_wait_timeout_seconds,
-            "order_checks_per_second": execution.order_checks_per_second,
-            "entry_order_timeout_seconds": execution.entry_order_timeout_seconds,
-            "exit_timeout_seconds": execution.exit_timeout_seconds,
-            "exit_retry_delay_seconds": execution.exit_retry_delay_seconds,
-            "tick_buffer_points": execution.tick_buffer_points,
-            "max_tick_age_seconds": execution.max_tick_age_seconds,
-            "socket_reconcile_settle_seconds": chart.socket_reconcile_settle_seconds,
-            "execute_instant": chart.execute_instant,
-            "candle_lookback_days": chart.previous_days,
-            "audit_log_dir": execution.audit_log_dir,
-            "place_target_order": execution.place_target_order,
-            "place_protective_stop": execution.place_protective_stop,
-            "use_stop_market": execution.use_stop_market,
-        },
-    }
-
-
-def _load_effective_worker_state() -> LiveWorkerState | None:
-    state = load_worker_state()
-    if state is None or state.status in {"STOPPED", "ERROR"}:
-        return state
-    if not is_process_running(state.pid):
-        return stale_state_as_stopped(state)
-    return state
-
-
-def _read_worker_status(state: LiveWorkerState | None) -> dict[str, Any]:
-    if state is None or not state.status_path:
-        return {}
-    path = Path(state.status_path)
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text())
-    except Exception:
-        return {}
-
-
-def _with_sleep_prevention(command: list[str]) -> list[str]:
-    caffeinate_path = shutil.which("caffeinate") if sys.platform == "darwin" else None
-    if not caffeinate_path:
-        return command
-    return [caffeinate_path, "-dimsu", *command]
-
-
-def _start_worker(values: LiveMonitorFormValues) -> LiveWorkerState:
-    existing = _load_effective_worker_state()
-    if existing and existing.status not in {"STOPPED", "ERROR"} and is_process_running(existing.pid):
-        logger.info("Worker start requested but existing worker is active session_id={} pid={} status={}", existing.session_id, existing.pid, existing.status)
-        return existing
-
-    session_id = uuid4().hex[:12]
-    root = _worker_root(session_id)
-    root.mkdir(parents=True, exist_ok=True)
-    config_path = root / "config.json"
-    status_path = root / "status.json"
-    log_path = root / "worker.log"
-    tick_log_path = root / "ticks.csv"
-    config_path.write_text(json.dumps(_worker_config_snapshot(values), indent=2, default=_json_default))
-
-    base_command = [
-        sys.executable,
-        str(_REPO_ROOT / "scripts" / "run_live_session.py"),
-        "--config",
-        str(config_path),
-        "--session-id",
-        session_id,
-        "--status-path",
-        str(status_path),
-        "--tick-log-path",
-        str(tick_log_path),
-    ]
-    command = _with_sleep_prevention(base_command)
-    logger.info(
-        "Launching live worker session_id={} mode={} config={} status={} tick_log={} log={} command={}",
-        session_id,
-        values.mode.value,
-        config_path,
-        status_path,
-        tick_log_path,
-        log_path,
-        " ".join(command),
-    )
-    with log_path.open("a") as log_handle:
-        process = subprocess.Popen(
-            command,
-            cwd=_REPO_ROOT,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-
-    state = LiveWorkerState(
-        session_id=session_id,
-        pid=process.pid,
-        mode=values.mode.value,
-        status="STARTING",
-        started_at=date.today().isoformat(),
-        config_path=str(config_path),
-        status_path=str(status_path),
-        log_path=str(log_path),
-        command=command,
-        message="Worker process launched",
-    )
-    save_worker_state(state)
-    logger.info("Live worker process launched session_id={} pid={} log={}", session_id, process.pid, log_path)
-    return state
-
-
-def _stop_worker(state: LiveWorkerState) -> LiveWorkerState:
-    if not is_process_running(state.pid):
-        logger.info("Stop worker requested but process is already stopped session_id={} pid={}", state.session_id, state.pid)
-        return mark_worker_stopped(state, "Worker was already stopped")
-    try:
-        logger.warning("Sending SIGTERM to worker process group session_id={} pid={}", state.session_id, state.pid)
-        os.killpg(state.pid, signal.SIGTERM)
-    except Exception:
-        try:
-            logger.warning("Process-group SIGTERM failed; sending SIGTERM to worker process session_id={} pid={}", state.session_id, state.pid)
-            os.kill(state.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            logger.info("Stop worker requested but process disappeared session_id={} pid={}", state.session_id, state.pid)
-            return mark_worker_stopped(state, "Worker was already stopped")
-    return mark_worker_stopped(state, "Stop requested from dashboard")
 
 
 def _read_audit_csv(day_dir: Path, prefix: str) -> tuple[Path | None, pd.DataFrame]:
@@ -970,8 +872,8 @@ def _seconds_until_next_chart_refresh(refresh_seconds: int, now: pd.Timestamp | 
 
 
 def _load_live_chart_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
-    state = _load_effective_worker_state()
-    status = _read_worker_status(state)
+    state = load_effective_worker_state()
+    status = read_worker_status(state)
     chart_timeframe = str(status.get("candle_timeframe") or values.common.timeframe)
     status_reconcile_seconds = status.get("reconcile_interval_seconds") if status.get("candle_timeframe") else None
     worker_reconcile_seconds = int(
@@ -1094,8 +996,13 @@ def _mode_detail(values: LiveMonitorFormValues, live_gate_env: bool) -> str:
 
 
 def _protection_label(execution: LiveExecutionFormValues) -> str:
-    target = "Target ON" if execution.place_target_order else "Target OFF"
-    stop = "SL-M ON" if execution.place_protective_stop and execution.use_stop_market else "Stop ON" if execution.place_protective_stop else "Stop OFF"
+    if execution.software_exit_only:
+        target = "Target ON" if execution.place_target_order else "Target OFF"
+        backup = "+ GTT" if execution.place_gtt_stop_backup else ""
+        stop = f"Software stop {execution.software_stop_buffer_points:g}{backup}"
+    else:
+        target = "Target ON" if execution.place_target_order else "Target OFF"
+        stop = "SL-M ON" if execution.place_protective_stop and execution.use_stop_market else "Stop ON" if execution.place_protective_stop else "Stop OFF"
     return f"{target} | {stop}"
 
 
@@ -1186,8 +1093,8 @@ def _render_launch_controls(values: LiveMonitorFormValues, kite_connected: bool,
         start_label = "Start Live WebSocket Worker"
     else:
         start_label = "Start WebSocket Worker"
-    state = _load_effective_worker_state()
-    status = _read_worker_status(state)
+    state = load_effective_worker_state()
+    status = read_worker_status(state)
     worker_running = bool(state and state.status not in {"STOPPED", "ERROR"} and is_process_running(state.pid))
 
     live_confirmed = True
@@ -1218,13 +1125,13 @@ def _render_launch_controls(values: LiveMonitorFormValues, kite_connected: bool,
     col_start, col_stop = st.columns(2)
     if col_start.button(start_label, disabled=start_disabled, width="stretch", help=help_text):
         try:
-            _start_worker(values)
+            start_worker(values)
             st.success("Worker launch requested.")
             st.rerun()
         except Exception as exc:
             st.error(f"Could not start worker: {exc}")
     if col_stop.button("Stop Worker", disabled=stop_disabled, width="stretch", help="Stops the tracked worker process") and state:
-        _stop_worker(state)
+        stop_worker(state)
         st.warning("Stop requested for worker.")
         st.rerun()
 
@@ -1636,7 +1543,7 @@ def _render_live_candle_chart(values: LiveMonitorFormValues) -> None:
         f"The chart data refreshes on IST clock seconds {boundaries}."
     )
 
-    state = _load_effective_worker_state()
+    state = load_effective_worker_state()
     worker_running = bool(state and state.status not in {"STOPPED", "ERROR"} and is_process_running(state.pid))
     auto_refresh = st.toggle(
         f"Auto-refresh chart data every {values.chart.refresh_seconds}s clock",
@@ -1737,6 +1644,33 @@ def render() -> None:
                 "Token may have expired — go to **Kite Auth** and re-login.",
             )
             return
+
+        capture_col, note_col = st.columns([1.2, 3])
+        with capture_col:
+            if st.button("Capture actual Kite order log", type="primary", width="stretch"):
+                with st.spinner("Writing Kite order book snapshot..."):
+                    fresh_data = _fetch_kite_summary(api_key, access_token)
+                    if fresh_data.get("ok"):
+                        paths = _write_kite_order_snapshot(fresh_data)
+                        st.session_state["_kite_order_snapshot_paths"] = {key: str(value) for key, value in paths.items() if key != "day_dir"}
+                        st.session_state["_monitor_data"] = fresh_data
+                        st.success("Actual Kite order log captured.")
+                    else:
+                        st.error(f"Could not capture Kite order log: {fresh_data.get('error')}")
+        with note_col:
+            st.caption("Writes full read-only Kite orders and positions for today under `logs/kite_orders/`. Share these files with audit logs for slippage investigations.")
+
+        snapshot_paths = st.session_state.get("_kite_order_snapshot_paths", {})
+        if snapshot_paths:
+            d1, d2, d3 = st.columns(3)
+            for col, label, key, mime in [
+                (d1, "Download orders CSV", "orders_csv", "text/csv"),
+                (d2, "Download positions CSV", "positions_csv", "text/csv"),
+                (d3, "Download snapshot JSON", "snapshot_json", "application/json"),
+            ]:
+                path = Path(snapshot_paths.get(key, ""))
+                if path.exists():
+                    col.download_button(label, data=path.read_bytes(), file_name=path.name, mime=mime, width="stretch")
 
         import pandas as pd
 

@@ -125,14 +125,28 @@ def test_live_execution_config_defaults_market_protection_to_two_percent():
     live_config = _live_execution_config(config)
 
     assert live_config.market_protection_percent == 2.0
+    assert live_config.software_exit_only is True
+    assert live_config.place_gtt_stop_backup is True
+    assert live_config.software_stop_buffer_points == -1.0
 
 
 def test_live_execution_config_reads_market_protection_percent():
-    config = {"execution": {"market_protection_percent": 1.25}}
+    config = {"execution": {"market_protection_percent": 1.25, "software_exit_only": False, "place_gtt_stop_backup": False, "software_stop_buffer_points": -0.5}}
 
     live_config = _live_execution_config(config)
 
     assert live_config.market_protection_percent == 1.25
+    assert live_config.software_exit_only is False
+    assert live_config.place_gtt_stop_backup is False
+    assert live_config.software_stop_buffer_points == -0.5
+
+
+def test_live_execution_config_migrates_positive_software_stop_buffer():
+    config = {"execution": {"software_stop_buffer_points": 2.0}}
+
+    live_config = _live_execution_config(config)
+
+    assert live_config.software_stop_buffer_points == -2.0
 
 
 def test_build_candle_rows_keeps_only_closed_candles():

@@ -99,6 +99,12 @@ class TestRiskManager:
         with pytest.raises(RiskViolationError, match="Capital required"):
             rm.validate_signal(s, date(2025, 1, 2), 0)
 
+    def test_quantity_limit_enforced(self):
+        rm = RiskManager(_cfg(quantity=101, max_quantity=100, max_capital_per_trade=999999.0))
+        s = _signal(entry_price=100.0)
+        with pytest.raises(RiskViolationError, match="Quantity 101 > max_quantity 100"):
+            rm.validate_signal(s, date(2025, 1, 2), 0)
+
     def test_record_pnl_accumulates(self):
         rm = RiskManager(_cfg())
         d = date(2025, 1, 2)

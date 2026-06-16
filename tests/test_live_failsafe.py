@@ -83,6 +83,7 @@ def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
         exit_retry_delay_seconds=0.05,
         max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
+        software_exit_only=False,
     )
     defaults.update(kwargs)
     return LiveExecutionConfig(**defaults)

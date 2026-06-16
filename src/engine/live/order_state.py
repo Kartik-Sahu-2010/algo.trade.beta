@@ -1,0 +1,60 @@
+"""Persistent idempotency state for live order orchestration."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any, Mapping
+
+from src.core.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+class LiveOrderStateStore:
+    """Tiny JSON store for idempotent live order orchestration."""
+
+    def __init__(self, path: str | Path | None) -> None:
+        self.path = Path(path) if path else None
+
+    def read(self) -> dict[str, Any]:
+        if self.path is None or not self.path.exists():
+            return {"signals": {}}
+        try:
+            with self.path.open() as handle:
+                data = json.load(handle)
+        except Exception:
+            logger.exception("Live order state read failed path={}", self.path)
+            return {"signals": {}}
+        if not isinstance(data, dict):
+            return {"signals": {}}
+        data.setdefault("signals", {})
+        return data
+
+    def record(self, key: str, updates: Mapping[str, Any]) -> dict[str, Any]:
+        data = self.read()
+        signals = data.setdefault("signals", {})
+        record = signals.setdefault(key, {})
+        record.update({name: self._json_value(value) for name, value in updates.items()})
+        self.write(data)
+        return dict(record)
+
+    def get(self, key: str) -> dict[str, Any]:
+        return dict(self.read().get("signals", {}).get(key, {}))
+
+    def write(self, data: Mapping[str, Any]) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True, default=str))
+        tmp_path.replace(self.path)
+
+    @staticmethod
+    def _json_value(value: Any) -> Any:
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, Enum):
+            return value.value
+        return value

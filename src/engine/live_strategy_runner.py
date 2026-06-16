@@ -49,6 +49,7 @@ class LiveStrategyRunner:
         live_config: LiveExecutionConfig,
         status_callback: StatusCallback | None = None,
         start_exit_monitor: bool = True,
+        halt_callback: Callable[[], None] | None = None,
     ) -> None:
         self._runtimes = {runtime.instrument.instrument_token: runtime for runtime in runtimes}
         self._risk = risk_manager
@@ -56,6 +57,7 @@ class LiveStrategyRunner:
         self._live_config = live_config
         self._status_callback = status_callback
         self._start_exit_monitor = start_exit_monitor
+        self._halt_callback = halt_callback
 
     def process_snapshot(
         self,
@@ -275,14 +277,22 @@ class LiveStrategyRunner:
                 result = runtime.executor.monitor_trade_until_exit(trade, runtime.instrument.instrument_token, timeout_seconds=None)
                 if result.status == "CLOSED" and result.trade and result.trade.exit_time:
                     self._risk.record_trade_pnl(result.trade.exit_time.date(), result.trade.pnl)
-                self._emit_status(
-                    {
-                        "last_strategy_event": f"TRADE_{result.status}",
-                        "last_strategy_symbol": runtime.instrument.tradingsymbol,
-                        "last_trade_id": result.trade_id,
-                        "last_trade_reason": result.reason,
-                    }
-                )
+                status_updates = {
+                    "last_strategy_event": f"TRADE_{result.status}",
+                    "last_strategy_symbol": runtime.instrument.tradingsymbol,
+                    "last_trade_id": result.trade_id,
+                    "last_trade_reason": result.reason,
+                }
+                if result.status == "EXIT_PENDING":
+                    status_updates.update(
+                        {
+                            "status": "ERROR",
+                            "message": "Exit order pending; manual broker reconciliation required",
+                        }
+                    )
+                self._emit_status(status_updates)
+                if result.status == "EXIT_PENDING" and self._halt_callback is not None:
+                    self._halt_callback()
             except Exception as exc:
                 logger.exception("Live exit monitor failed for {} trade {}: {}", runtime.instrument.tradingsymbol, trade.trade_id, exc)
                 self._log_failure(
