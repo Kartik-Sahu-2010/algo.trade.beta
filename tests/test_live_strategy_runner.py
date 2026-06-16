@@ -106,6 +106,12 @@ def _failure_rows(tmp_path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+def _trade_rows(tmp_path: Path) -> list[dict[str, str]]:
+    path = tmp_path / "2026-06-15" / "trade_audit_2026-06-15.csv"
+    with path.open() as handle:
+        return list(csv.DictReader(handle))
+
+
 def test_live_strategy_runner_warms_up_then_executes_new_signal(tmp_path):
     cfg = _strategy_cfg()
     live_cfg = _live_cfg(tmp_path)
@@ -182,3 +188,35 @@ def test_live_strategy_runner_audits_strategy_exception_and_continues(tmp_path):
     assert failure_rows[-1]["component"] == "STRATEGY"
     assert failure_rows[-1]["reason"] == "Strategy failed while processing closed candle"
     assert "strategy calculation failed" in failure_rows[-1]["message"]
+
+
+def test_live_strategy_runner_audits_no_signal_closed_candle(tmp_path):
+    cfg = _strategy_cfg()
+    live_cfg = _live_cfg(tmp_path)
+    tick_store = LatestTickStore()
+    order_client = FakeLiveOrderClient()
+    audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+    executor = LiveSignalExecutor(cfg, live_cfg, tick_store, order_client, audit, session_id="RUNNERTEST")
+    runtime = LiveInstrumentRuntime(
+        instrument=LiveInstrument(111, cfg.symbol, "NFO", "CE"),
+        strategy_config=cfg,
+        strategy=CloseAboveStrategy(cfg, threshold=999.0),
+        executor=executor,
+    )
+    runner = LiveStrategyRunner(
+        [runtime],
+        RiskManager(cfg),
+        audit,
+        live_cfg,
+        start_exit_monitor=False,
+    )
+
+    results = runner.process_snapshot([_row("09:15", 105.0)])
+
+    assert results == []
+    assert order_client.requests == []
+    rows = _trade_rows(tmp_path)
+    assert rows[-1]["event_type"] == "NO_SIGNAL"
+    assert rows[-1]["reason"] == "Strategy returned no entry signal for processed closed candle"
+    assert rows[-1]["strategy_state"]
+    assert rows[-1]["position_size"] == "0"

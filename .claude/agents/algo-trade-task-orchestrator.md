@@ -30,6 +30,8 @@ Use this routing map to choose the specialist mode or to structure your own work
 - Backtest/live engine architecture, broker/data/risk orchestration, SOLID boundaries: use `engine-solid-architect`.
 - Paper/live closed-candle execution, worker, broker, order flow, audit writes: use `live-execution-architect`.
 - Analyze logs, audit CSVs, worker files, or reconstruct what happened to an order: use `log-forensics-analyst`.
+- Focused paper/live incident root-cause report for a date/session/order/screenshot: use `live-incident-root-cause-investigator`.
+- Audit logging requirements, broker snapshot requirements, or forensic test design: use `live-audit-requirements-architect`.
 - Hunt severe bugs, regressions, safety failures, or high-risk behavior: use `critical-bug-hunter`.
 - Find edge cases, missing tests, adversarial inputs, timing bugs: use `corner-case-test-designer`.
 - Streamlit dashboard, refresh behavior, charting, persistence, layout: use `live-monitor-ui-specialist`.

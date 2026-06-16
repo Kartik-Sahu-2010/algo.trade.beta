@@ -147,6 +147,15 @@ class PartiallyFilledEntryOrderClient(FakeLiveOrderClient):
         return cancelled
 
 
+class SparseCancelPartialEntryOrderClient(PartiallyFilledEntryOrderClient):
+    def cancel_order(self, order_id: str, variety: str = "regular"):
+        self.cancelled_order_ids.append(order_id)
+        snapshot = self.orders[order_id]
+        cancelled = replace(snapshot, status="CANCELLED", filled_quantity=0, pending_quantity=0)
+        self.orders[order_id] = cancelled
+        return cancelled
+
+
 class StopFillsDuringCancelClient(FakeLiveOrderClient):
     """Resting SL-M actually fills at the broker at the instant we try to cancel it."""
 
@@ -189,6 +198,12 @@ def _order_rows(tmp_path: Path) -> list[dict[str, str]]:
 
 def _failure_rows(tmp_path: Path) -> list[dict[str, str]]:
     path = tmp_path / "2026-06-15" / "failure_audit_2026-06-15.csv"
+    with path.open() as handle:
+        return list(csv.DictReader(handle))
+
+
+def _broker_rows(tmp_path: Path) -> list[dict[str, str]]:
+    path = tmp_path / "2026-06-15" / "broker_audit_2026-06-15.csv"
     with path.open() as handle:
         return list(csv.DictReader(handle))
 
@@ -269,7 +284,15 @@ class TestLiveSignalExecutor:
         assert entry_row["live_buy_price"] == "154.0"
         assert entry_row["stop_loss"] == "145.0"
         assert entry_row["target_price"] == "185.0"
+        assert stop_row["market_protection"] == "2.0"
         assert stop_row["target_order_id"]
+        broker_rows = _broker_rows(tmp_path)
+        event_types = [row["event_type"] for row in broker_rows]
+        assert "ENTRY_ORDER_PLACED" in event_types
+        assert "TARGET_ORDER_PLACED" in event_types
+        assert "STOP_ORDER_PLACED" in event_types
+        assert broker_rows[-1]["orders_count_today"]
+        assert broker_rows[-1]["positions_json"]
 
     def test_entry_order_exception_writes_order_and_failure_audit(self, tmp_path):
         tick_store = LatestTickStore()
@@ -297,6 +320,11 @@ class TestLiveSignalExecutor:
         failure_rows = _failure_rows(tmp_path)
         assert failure_rows[-1]["component"] == "ORDER_MANAGER"
         assert failure_rows[-1]["reason"] == "ENTRY order placement failed"
+        broker_rows = _broker_rows(tmp_path)
+        assert broker_rows[-1]["event_type"] == "ENTRY_ORDER_PLACEMENT_FAILED"
+        assert broker_rows[-1]["severity"] == "ERROR"
+        assert broker_rows[-1]["symbol"] == "NIFTY26JUN25000CE"
+        assert "Kite entry placement failed" in broker_rows[-1]["status_message"]
 
     def test_stop_order_exception_keeps_trade_active_and_audits_failure(self, tmp_path):
         tick_store = LatestTickStore()
@@ -348,6 +376,21 @@ class TestLiveSignalExecutor:
         assert rows[-1]["quantity"] == "25"
         assert rows[-1]["filled_quantity"] == "25"
         assert "partially filled" in rows[-1]["reason"]
+
+    def test_partial_entry_fill_survives_sparse_cancel_snapshot(self, tmp_path):
+        executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=SparseCancelPartialEntryOrderClient())
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+        result = executor.execute_signal(_signal())
+
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        assert result.entry_order is not None
+        assert result.entry_order.status == "CANCELLED"
+        assert result.entry_order.filled_quantity == 25
+        assert result.trade.quantity == 25
+        assert order_client.requests[1].quantity == 25
+        assert order_client.requests[2].quantity == 25
 
     def test_enters_when_price_returns_into_range_during_wait(self, tmp_path):
         executor, tick_store, _order_client, _audit = _executor(tmp_path)
@@ -528,6 +571,9 @@ class TestLiveSignalExecutor:
         assert force_exit_request.market_protection == pytest.approx(2.0)
         rows = _trade_rows(tmp_path)
         assert rows[-1]["event_type"] == "FORCE_EXIT"
+        order_rows = _order_rows(tmp_path)
+        force_exit_row = next(row for row in order_rows if row["order_role"] == "FORCE_EXIT")
+        assert force_exit_row["market_protection"] == "2.0"
 
     def test_force_exit_uses_protective_fill_and_avoids_double_sell(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path, now=_ts("15:15"))

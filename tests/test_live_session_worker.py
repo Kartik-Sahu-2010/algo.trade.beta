@@ -5,7 +5,7 @@ from datetime import date, datetime
 import pandas as pd
 import pytz
 
-from scripts.run_live_session import _open_positions_for_subscriptions, _tick_timestamp, resolve_instruments
+from scripts.run_live_session import _live_execution_config, _open_positions_for_subscriptions, _tick_timestamp, resolve_instruments
 from src.engine.live_candles import HistoricalCandleReconciler, LiveInstrument, WebSocketCandleBuilder, build_candle_rows, candle_start_for_time, reconcile_interval_seconds
 from src.engine.live_models import MarketTick
 
@@ -117,6 +117,22 @@ def test_open_positions_for_subscriptions_filters_nonzero_subscribed_symbols():
 
     assert len(open_positions) == 1
     assert open_positions[0]["tradingsymbol"] == "NIFTY26JUN25000CE"
+
+
+def test_live_execution_config_defaults_market_protection_to_two_percent():
+    config = {"execution": {}}
+
+    live_config = _live_execution_config(config)
+
+    assert live_config.market_protection_percent == 2.0
+
+
+def test_live_execution_config_reads_market_protection_percent():
+    config = {"execution": {"market_protection_percent": 1.25}}
+
+    live_config = _live_execution_config(config)
+
+    assert live_config.market_protection_percent == 1.25
 
 
 def test_build_candle_rows_keeps_only_closed_candles():

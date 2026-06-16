@@ -140,6 +140,7 @@ class LiveStrategyRunner:
                 continue
 
             if not signal or not signal.is_entry:
+                self._audit_no_signal(runtime, row, position_size, reconcile_time)
                 continue
             logger.info(
                 "Live strategy signal emitted symbol={} token={} candle_time={} entry={} stop={} target={} execute_signals={}",
@@ -388,6 +389,44 @@ class LiveStrategyRunner:
                 "stop_loss": signal.stop_loss,
                 "target_price": signal.target,
                 "quantity": runtime.strategy_config.quantity,
+                "price_check_interval_ms": self._live_config.price_check_interval_ms,
+                "order_checks_per_second": self._live_config.order_checks_per_second,
+                "historical_reconcile_ts": reconcile_time,
+            }
+        )
+
+    def _audit_no_signal(
+        self,
+        runtime: LiveInstrumentRuntime,
+        row: pd.Series,
+        position_size: int,
+        reconcile_time: datetime,
+    ) -> None:
+        fast_col = f"ema{runtime.strategy_config.fast_ema_length}"
+        slow_col = f"ema{runtime.strategy_config.slow_ema_length}"
+        strategy_state = getattr(runtime.strategy, "state", "UNAVAILABLE")
+        state_value = getattr(strategy_state, "value", strategy_state)
+        self._audit.log_trade(
+            {
+                "event_time": ist_now(),
+                "session_id": runtime.executor.session_id,
+                "mode": runtime.strategy_config.mode.value,
+                "event_type": "NO_SIGNAL",
+                "reason": "Strategy returned no entry signal for processed closed candle",
+                "symbol": runtime.instrument.tradingsymbol,
+                "instrument_token": runtime.instrument.instrument_token,
+                "strategy_key": runtime.strategy_config.strategy_key,
+                "timeframe": runtime.strategy_config.timeframe,
+                "candle_time": row["timestamp"],
+                "open": row.get("open", ""),
+                "high": row.get("high", ""),
+                "low": row.get("low", ""),
+                "close": row.get("close", ""),
+                "fast_ema": row.get(fast_col, ""),
+                "slow_ema": row.get(slow_col, ""),
+                "quantity": runtime.strategy_config.quantity,
+                "position_size": position_size,
+                "strategy_state": state_value,
                 "price_check_interval_ms": self._live_config.price_check_interval_ms,
                 "order_checks_per_second": self._live_config.order_checks_per_second,
                 "historical_reconcile_ts": reconcile_time,

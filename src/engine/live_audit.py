@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
@@ -20,7 +21,8 @@ TRADE_COLUMNS = [
     "symbol", "instrument_token", "strategy_key", "timeframe", "candle_time",
     "open", "high", "low", "close", "fast_ema", "slow_ema", "pullback_high",
     "setup_low", "strategy_entry", "entry_bandwidth", "entry_cap", "live_buy_price",
-    "actual_entry_price", "stop_loss", "target_price", "ltp", "quantity",
+    "actual_entry_price", "stop_loss", "target_price", "risk", "ltp", "quantity",
+    "position_size", "strategy_state",
     "filled_quantity", "entry_order_id", "target_order_id", "stop_order_id",
     "exit_order_id", "exit_price", "exit_reason", "pnl", "price_check_interval_ms",
     "order_checks_per_second", "historical_reconcile_ts",
@@ -49,11 +51,23 @@ FAILURE_COLUMNS = [
     "exception_type", "message", "recovery_action",
 ]
 
+BROKER_COLUMNS = [
+    "event_time", "session_id", "mode", "component", "event_type", "severity", "reason",
+    "symbol", "exchange", "instrument_token", "strategy_key", "timeframe", "trade_id",
+    "order_role", "order_id", "status", "side", "order_type", "limit_price",
+    "trigger_price", "market_protection", "quantity", "filled_quantity", "pending_quantity",
+    "average_price", "status_message", "best_bid", "best_ask", "ltp", "position_quantity",
+    "open_positions_count", "orders_count_today", "open_orders_count", "complete_orders_count",
+    "rejected_orders_count", "cancelled_orders_count", "latest_order_id", "latest_order_status",
+    "latest_order_status_message", "orders_json", "positions_json", "context_json", "recovery_action",
+]
+
 AUDIT_FILES = {
     "trade": ("trade_audit", TRADE_COLUMNS),
     "order": ("order_audit", ORDER_COLUMNS),
     "candle": ("candle_audit", CANDLE_COLUMNS),
     "failure": ("failure_audit", FAILURE_COLUMNS),
+    "broker": ("broker_audit", BROKER_COLUMNS),
 }
 
 
@@ -112,6 +126,9 @@ class LiveCsvAuditLogger:
 
     def log_failure(self, row: Mapping[str, Any]) -> None:
         self._log("failure", row)
+
+    def log_broker(self, row: Mapping[str, Any]) -> None:
+        self._log("broker", row)
 
     def _log(self, audit_type: str, row: Mapping[str, Any]) -> None:
         if self._closed:
@@ -193,6 +210,8 @@ class LiveCsvAuditLogger:
             return value.value
         if value is None:
             return ""
+        if isinstance(value, Mapping) or isinstance(value, (list, tuple)):
+            return json.dumps(value, default=str, sort_keys=True, separators=(",", ":"))
         return value
 
     def __enter__(self) -> "LiveCsvAuditLogger":

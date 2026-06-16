@@ -24,8 +24,8 @@ limit_price_from_quote = manual_test_order_helpers.limit_price_from_quote
 position_quantity = manual_test_order_helpers.position_quantity
 public_ip_snapshot = manual_test_order_helpers.public_ip_snapshot
 snapshot_fields = manual_test_order_helpers.snapshot_fields
-test_order_log_path = manual_test_order_helpers.test_order_log_path
-test_order_text_log_path = manual_test_order_helpers.test_order_text_log_path
+build_test_order_log_path = manual_test_order_helpers.test_order_log_path
+build_test_order_text_log_path = manual_test_order_helpers.test_order_text_log_path
 wait_for_terminal_order = manual_test_order_helpers.wait_for_terminal_order
 
 
@@ -244,8 +244,8 @@ def render() -> None:
     if "manual_test_id" not in st.session_state:
         st.session_state.manual_test_id = uuid4().hex[:12]
     test_id = st.session_state.manual_test_id
-    log_path = test_order_log_path(_LOG_BASE_DIR)
-    text_log_path = test_order_text_log_path(_LOG_BASE_DIR)
+    log_path = build_test_order_log_path(_LOG_BASE_DIR)
+    text_log_path = build_test_order_text_log_path(_LOG_BASE_DIR)
 
     with st.container(border=True):
         st.markdown("**Preflight Log**")

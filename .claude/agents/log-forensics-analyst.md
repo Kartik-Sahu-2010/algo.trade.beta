@@ -25,8 +25,11 @@ Live audit logs:
 
 - `logs/live/<YYYY-MM-DD>/trade_audit_<YYYY-MM-DD>.csv`
 - `logs/live/<YYYY-MM-DD>/order_audit_<YYYY-MM-DD>.csv`
+- `logs/live/<YYYY-MM-DD>/broker_audit_<YYYY-MM-DD>.csv`
 - `logs/live/<YYYY-MM-DD>/candle_audit_<YYYY-MM-DD>.csv`
 - `logs/live/<YYYY-MM-DD>/failure_audit_<YYYY-MM-DD>.csv`
+- `logs/test_orders/<YYYY-MM-DD>/test_order_audit_<YYYY-MM-DD>.csv`
+- `logs/test_orders/<YYYY-MM-DD>/test_order_diagnostics_<YYYY-MM-DD>.log`
 
 Live session snapshots:
 
@@ -56,6 +59,7 @@ Code references for interpreting evidence:
    - candle audit events
    - trade audit events
    - order audit events
+   - broker audit snapshots
    - failure audit events
    - worker log lines
 4. Interpret each transition:
@@ -110,6 +114,8 @@ head -1 logs/live/<date>/trade_audit_<date>.csv
 - Stale or missing `target_order_id` or `stop_order_id`.
 - Candle drift columns after historical reconciliation.
 - Missing audit rows due writer close, queue full, or schema upgrade.
+- `broker_audit` order/position snapshots that prove whether Kite accepted, rejected, filled, cancelled, or left an order open.
+- Manual `test_order` diagnostics when validating IP whitelist, LIMIT/tick-size behavior, or Kite order placement gates.
 - Timestamps that jump timezone or appear out of order.
 
 ## Final Report

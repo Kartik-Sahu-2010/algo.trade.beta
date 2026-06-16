@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from enum import Enum
 from threading import Condition
 from time import monotonic, sleep
 from typing import Any, Callable, Mapping, Optional
@@ -919,7 +920,17 @@ class LiveSignalExecutor:
         except Exception as exc:
             logger.exception("{} order placement failed for {}: {}", role, request.symbol, exc)
             failed_order = self._failed_order_snapshot(request, exc)
+            context = {**dict(context or {}), "order_role": role, "symbol": request.symbol, "exchange": request.exchange}
             self.audit.log_order(self._order_row(role, failed_order, f"{success_reason} failed", str(exc), context=context))
+            self._audit_broker_snapshot(
+                component="ORDER_MANAGER",
+                event_type=f"{role}_ORDER_PLACEMENT_FAILED",
+                reason=f"{role} order placement failed",
+                order=failed_order,
+                context=context,
+                severity="ERROR",
+                recovery_action="Check Kite order book/positions manually before continuing live trading",
+            )
             self._log_failure(
                 component="ORDER_MANAGER",
                 reason=f"{role} order placement failed",
@@ -927,7 +938,15 @@ class LiveSignalExecutor:
                 recovery_action="Check broker order book/positions manually before continuing live trading",
             )
             return None
+        context = {**dict(context or {}), "order_role": role, "symbol": request.symbol, "exchange": request.exchange}
         self.audit.log_order(self._order_row(role, order, success_reason, context=context))
+        self._audit_broker_snapshot(
+            component="ORDER_MANAGER",
+            event_type=f"{role}_ORDER_PLACED",
+            reason=success_reason,
+            order=order,
+            context=context,
+        )
         logger.info(
             "{} order placement returned session_id={} symbol={} order_id={} status={} avg_price={}",
             role,
@@ -942,6 +961,15 @@ class LiveSignalExecutor:
     def _get_order_snapshot(self, order_id: str, reason: str) -> Optional[OrderSnapshot]:
         try:
             snapshot = self.order_client.get_order(order_id)
+            if snapshot is None:
+                self._audit_broker_snapshot(
+                    component="ORDER_STATUS",
+                    event_type="ORDER_STATUS_MISSING",
+                    reason=reason,
+                    context={"order_id": order_id},
+                    severity="WARN",
+                )
+                return None
             logger.debug(
                 "Order status lookup session_id={} order_id={} status={} filled={} pending={}",
                 self.session_id,
@@ -949,6 +977,13 @@ class LiveSignalExecutor:
                 snapshot.status,
                 snapshot.filled_quantity,
                 snapshot.pending_quantity,
+            )
+            self._audit_broker_snapshot(
+                component="ORDER_STATUS",
+                event_type="ORDER_STATUS_LOOKUP",
+                reason=reason,
+                order=snapshot,
+                context={"order_id": order_id},
             )
             return snapshot
         except Exception as exc:
@@ -960,6 +995,158 @@ class LiveSignalExecutor:
                 recovery_action="Check broker order book manually; executor will continue using the last known order snapshot",
             )
             return None
+
+    def _audit_broker_snapshot(
+        self,
+        *,
+        component: str,
+        event_type: str,
+        reason: str,
+        order: Optional[OrderSnapshot] = None,
+        context: Optional[Mapping[str, Any]] = None,
+        severity: str = "INFO",
+        recovery_action: str = "",
+    ) -> None:
+        log_broker = getattr(self.audit, "log_broker", None)
+        if not callable(log_broker):
+            return
+        context_data = dict(context or {})
+        orders: list[Any] = []
+        positions: Any = {}
+        orders_error = ""
+        positions_error = ""
+        try:
+            orders = self.order_client.get_orders()
+        except Exception as exc:
+            orders_error = f"{exc.__class__.__name__}: {exc}"
+        try:
+            positions = self.order_client.get_positions()
+        except Exception as exc:
+            positions_error = f"{exc.__class__.__name__}: {exc}"
+
+        symbol = self._clean_context_value(context_data.get("symbol") or (order.symbol if order else ""))
+        exchange = self._clean_context_value(context_data.get("exchange") or (order.exchange if order else self.strategy_config.exchange))
+        latest_order = self._latest_order_dict(orders, order.order_id if order else self._clean_context_value(context_data.get("order_id")))
+        status_counts = self._order_status_counts(orders)
+        row: dict[str, Any] = {
+            "event_time": self._now(),
+            "session_id": self.session_id,
+            "mode": self.strategy_config.mode.value,
+            "component": component,
+            "event_type": event_type,
+            "severity": severity,
+            "reason": reason,
+            "symbol": symbol,
+            "exchange": exchange,
+            "instrument_token": context_data.get("instrument_token", self.strategy_config.instrument_token),
+            "strategy_key": context_data.get("strategy_key", self.strategy_config.strategy_key),
+            "timeframe": context_data.get("timeframe", self.strategy_config.timeframe),
+            "trade_id": context_data.get("trade_id", order.raw.get("trade_id", "") if order and isinstance(order.raw, Mapping) else ""),
+            "order_role": context_data.get("order_role", ""),
+            "order_id": order.order_id if order else context_data.get("order_id", ""),
+            "status": order.status if order else "",
+            "side": order.side if order else "",
+            "order_type": order.order_type if order else "",
+            "limit_price": order.price if order else "",
+            "trigger_price": order.trigger_price if order else "",
+            "market_protection": order.market_protection if order else "",
+            "quantity": order.quantity if order else "",
+            "filled_quantity": order.filled_quantity if order else "",
+            "pending_quantity": order.pending_quantity if order else "",
+            "average_price": order.average_price if order else "",
+            "status_message": order.status_message if order else "",
+            "best_bid": context_data.get("best_bid", ""),
+            "best_ask": context_data.get("best_ask", context_data.get("live_buy_price", "")),
+            "ltp": context_data.get("ltp", ""),
+            "position_quantity": self._position_quantity_for_symbol(positions, exchange, symbol),
+            "open_positions_count": self._open_positions_count(positions),
+            "orders_count_today": len(orders) if isinstance(orders, list) else 0,
+            "open_orders_count": status_counts.get("OPEN", 0) + status_counts.get("TRIGGER PENDING", 0),
+            "complete_orders_count": status_counts.get("COMPLETE", 0),
+            "rejected_orders_count": status_counts.get("REJECTED", 0),
+            "cancelled_orders_count": status_counts.get("CANCELLED", 0),
+            "latest_order_id": latest_order.get("order_id", ""),
+            "latest_order_status": latest_order.get("status", ""),
+            "latest_order_status_message": latest_order.get("status_message") or latest_order.get("status_message_raw", ""),
+            "orders_json": {"error": orders_error} if orders_error else orders,
+            "positions_json": {"error": positions_error} if positions_error else positions,
+            "context_json": context_data,
+            "recovery_action": recovery_action,
+        }
+        log_broker(row)
+
+    @staticmethod
+    def _order_status_counts(orders: Any) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        if not isinstance(orders, list):
+            return counts
+        for item in orders:
+            if not isinstance(item, Mapping):
+                continue
+            status = str(item.get("status", "")).upper()
+            if status:
+                counts[status] = counts.get(status, 0) + 1
+        return counts
+
+    @staticmethod
+    def _latest_order_dict(orders: Any, order_id: str = "") -> Mapping[str, Any]:
+        if not isinstance(orders, list):
+            return {}
+        if order_id:
+            for item in reversed(orders):
+                if isinstance(item, Mapping) and str(item.get("order_id", "")) == str(order_id):
+                    return item
+        for item in reversed(orders):
+            if isinstance(item, Mapping):
+                return item
+        return {}
+
+    @staticmethod
+    def _position_quantity_for_symbol(positions: Any, exchange: str, symbol: str) -> int:
+        rows = positions.get("net", []) if isinstance(positions, Mapping) else positions
+        if not isinstance(rows, list):
+            return 0
+        clean_exchange = str(exchange or "").upper()
+        clean_symbol = str(symbol or "").upper()
+        quantity = 0
+        for item in rows:
+            if not isinstance(item, Mapping):
+                continue
+            item_symbol = str(item.get("tradingsymbol") or item.get("symbol") or "").upper()
+            item_exchange = str(item.get("exchange") or "").upper()
+            if clean_symbol and item_symbol != clean_symbol:
+                continue
+            if clean_exchange and item_exchange and item_exchange != clean_exchange:
+                continue
+            try:
+                quantity += int(item.get("quantity") or 0)
+            except Exception:
+                continue
+        return quantity
+
+    @staticmethod
+    def _open_positions_count(positions: Any) -> int:
+        rows = positions.get("net", []) if isinstance(positions, Mapping) else positions
+        if not isinstance(rows, list):
+            return 0
+        count = 0
+        for item in rows:
+            if not isinstance(item, Mapping):
+                continue
+            try:
+                if int(item.get("quantity") or 0) != 0:
+                    count += 1
+            except Exception:
+                continue
+        return count
+
+    @staticmethod
+    def _clean_context_value(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, Enum):
+            return str(value.value)
+        return str(value)
 
     @staticmethod
     def _failed_order_snapshot(request: OrderRequest, exc: Exception) -> OrderSnapshot:
@@ -1017,6 +1204,8 @@ class LiveSignalExecutor:
             "entry_bandwidth": self.live_config.entry_bandwidth_points,
             "entry_cap": entry_cap,
             "live_buy_price": tick.executable_buy_price if tick else "",
+            "best_bid": tick.executable_sell_price if tick else "",
+            "best_ask": tick.executable_buy_price if tick else "",
             "stop_loss": signal.stop_loss,
             "target_price": signal.target,
             "ltp": tick.last_price if tick else "",
@@ -1054,6 +1243,8 @@ class LiveSignalExecutor:
             "entry_bandwidth": metadata.get("entry_bandwidth", self.live_config.entry_bandwidth_points),
             "entry_cap": metadata.get("entry_cap", ""),
             "live_buy_price": metadata.get("live_buy_price", ""),
+            "best_bid": tick.executable_sell_price if tick else "",
+            "best_ask": tick.executable_buy_price if tick else "",
             "actual_entry_price": trade.entry_price,
             "stop_loss": trade.stop_loss,
             "target_price": trade.target,
