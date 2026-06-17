@@ -119,7 +119,7 @@ class LiveExecutionConfig(BaseSettings):
     )
     tick_buffer_points: float = Field(default=0.0, ge=0)
     software_stop_buffer_points: float = Field(
-        default=-1.0,
+        default=-0.25,
         ge=-100,
         le=0,
         description="In software-stop mode, place the replacement sell limit at stop_loss plus this buffer.",

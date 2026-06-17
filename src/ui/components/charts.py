@@ -354,12 +354,16 @@ def render_lightweight_chart(
                     "size":     1,
                 })
             if exit_ok and show_trades:
+                exit_reason = str(tr.get("exit_reason") or "")
+                is_force = exit_reason == "FORCE_EXIT"
+                label = "FE" if is_force else ("T" if pnl > 0 else "SL")
+                color = "#ff6f00" if is_force else ("#1565c0" if pnl > 0 else "#c62828")
                 markers.append({
                     "time":     _to_lightweight_unix(tr["exit_time"]),
                     "position": "aboveBar",
-                    "color":    "#1565c0" if pnl > 0 else "#c62828",
+                    "color":    color,
                     "shape":    "arrowDown",
-                    "text":     f"S {tr['exit_price']:.0f} ({pnl:+.0f})",
+                    "text":     f"{label} {tr['exit_price']:.0f} ({pnl:+.0f})",
                     "size":     1,
                 })
         markers.sort(key=lambda m: m["time"])

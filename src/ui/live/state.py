@@ -41,9 +41,14 @@ def _valid_mode(raw: object) -> str:
 
 
 def _software_stop_buffer(raw: object) -> float:
+    from src.ui.live.sidebar import SOFTWARE_STOP_BUFFER_OPTIONS  # local import avoids circular dependency at module load
+
     if raw is None or raw == "":
-        return -1.0
-    return -abs(float(raw))
+        value = -1.0
+    else:
+        value = -abs(float(raw))
+    # Snap to the nearest valid option so a stale saved value never breaks the selectbox.
+    return min(SOFTWARE_STOP_BUFFER_OPTIONS, key=lambda opt: abs(opt - value))
 
 
 def init_live_form_defaults() -> None:

@@ -21,6 +21,8 @@ from src.ui.backtest.sidebar_components import render_kite_status, sidebar_headi
 from src.ui.live.models import LiveChartFormValues, LiveExecutionFormValues, LiveMonitorFormValues
 from src.ui.live.state import init_live_form_defaults, live_state_values, persist_current_live_state, save_live_form_state
 
+SOFTWARE_STOP_BUFFER_OPTIONS: list[float] = [-0.25, -0.5, -0.75, -1.0, -2.0, -5.0]
+
 
 def render_sidebar() -> LiveMonitorFormValues:
     init_live_form_defaults()
@@ -535,15 +537,14 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             on_change=persist_current_live_state,
             help="Extra limit-order cushion after price is inside the entry cap. It never increases price above the cap.",
         )
-        software_stop_buffer = st.number_input(
+        software_stop_buffer = st.selectbox(
             "Software stop buffer pts",
-            min_value=-100.0,
-            max_value=0.0,
-            step=0.25,
+            options=SOFTWARE_STOP_BUFFER_OPTIONS,
+            format_func=lambda x: f"{x} pts",
             key="live_software_stop_buffer_points",
             disabled=disabled,
             on_change=persist_current_live_state,
-            help="When software exits are ON, trigger near the stop and replace the target with a sell limit at stop loss plus this negative buffer.",
+            help="When software exits are ON, trigger = stop + abs(buffer) and limit = stop + buffer. Choose from: -0.25, -0.5, -0.75, -1.0, -2.0, -5.0 pts.",
         )
         max_tick_age = st.number_input(
             "Stale quote limit sec",
