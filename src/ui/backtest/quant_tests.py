@@ -196,9 +196,9 @@ def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None
     ctrl, btn = st.columns([3, 1])
     with ctrl:
         offset_count = st.slider(
-            "Strikes each side of ATM (per day)", min_value=1, max_value=5, value=1, step=1,
+            "Strikes each side of ATM (per day)", min_value=0, max_value=5, value=1, step=1,
             key=f"{key_prefix}_rolling_offsets",
-            help="1 = ATM, ATM+1, ATM-1 (3 strikes/day × CE/PE). The center moves with the index each day.",
+            help="0 = ATM only. 1 = ATM, ATM+1, ATM-1 (3 strikes/day × CE/PE). The center moves with the index each day.",
         )
     with btn:
         st.write("")
@@ -219,8 +219,9 @@ def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None
 
     outcome: RollingSweepResult | None = st.session_state.get(state_key)
     if outcome is None:
+        _atm_label = "ATM only" if offset_count == 0 else f"ATM ± {offset_count} strikes"
         st.info(
-            f"Press **Run Rolling Sweep** to test ATM ± {offset_count} strikes per day across the period. "
+            f"Press **Run Rolling Sweep** to test **{_atm_label}** per day across the period. "
             "This downloads the index daily candles plus each day's near-the-money option data, so the first run may take a while."
         )
         return
@@ -228,9 +229,11 @@ def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None
     verdict = outcome.verdict
     _render_confidence_banner(verdict)
     _render_config_label(values)
+    _side = (outcome.strikes_per_day - 1) // 2
+    _spread_label = "ATM only" if _side == 0 else f"ATM ± {_side}"
     st.caption(
-        f"Traded on **{outcome.days_traded}** day(s) · {outcome.strikes_per_day} strikes/day planned "
-        f"(ATM ± {(outcome.strikes_per_day - 1) // 2}) × CE/PE."
+        f"Traded on **{outcome.days_traded}** day(s) · {outcome.strikes_per_day} strike(s)/day planned "
+        f"({_spread_label}) × CE/PE."
     )
     if verdict.metrics:
         _render_metric_grid(verdict.metrics)
