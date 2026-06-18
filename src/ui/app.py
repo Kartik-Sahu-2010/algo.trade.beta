@@ -27,6 +27,7 @@ from src.ui.pages import (
     live_monitor,
     live_sim,
     logs_diagnostics,
+    ml_lab,
     strategy_config,
     test_order,
     trade_journal,
@@ -631,6 +632,7 @@ footer { display: none !important; }
 # ─────────────────────────────────────────────────────────────────────────────
 _NAV = [
     ("backtest", "Backtest", "fa-chart-line", backtest),
+    ("mllab", "ML Lab", "fa-robot", ml_lab),
     ("strategy", "Strategy", "fa-sliders", strategy_config),
     ("journal", "Journal", "fa-book-open", trade_journal),
     ("live", "Live", "fa-desktop", live_monitor),
