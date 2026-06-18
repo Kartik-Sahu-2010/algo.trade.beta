@@ -17,8 +17,25 @@ class FakeLiveOrderClient:
         self.deleted_gtt_ids: list[str] = []
         self.requests: list[OrderRequest] = []
         self.cancelled_order_ids: list[str] = []
+        self.modified_orders: list[tuple[str, float]] = []
         self._counter = 0
         self._gtt_counter = 0
+        # Marketable-fill modelling. A BUY LIMIT fills at the ask (price
+        # improvement) only if its limit clears the ask; otherwise it rests OPEN.
+        # The ask comes from `market_ask` if set, else from `tick_store`/`token`.
+        # If neither is available the limit fills at its own price (legacy).
+        self.market_ask: Optional[float] = None
+        self.tick_store: Any = None
+        self.token: Optional[int] = None
+
+    def _resolve_ask(self, request: OrderRequest) -> Optional[float]:
+        if self.market_ask is not None:
+            return float(self.market_ask)
+        if self.tick_store is not None and self.token is not None:
+            tick = self.tick_store.get(self.token)
+            if tick is not None:
+                return float(tick.executable_buy_price)
+        return None
 
     def place_order(self, request: OrderRequest) -> OrderSnapshot:
         self._counter += 1
@@ -30,7 +47,17 @@ class FakeLiveOrderClient:
         pending_quantity = request.quantity
         average_price = 0.0
 
-        if request.side == Side.BUY or request.order_type == "MARKET" or (request.side == Side.SELL and request.tag and request.tag.endswith("EXT")):
+        is_buy_limit = request.side == Side.BUY and request.order_type == "LIMIT"
+        ask = self._resolve_ask(request) if is_buy_limit else None
+        if is_buy_limit and ask is not None:
+            # Marketable only if the limit clears the ask; fill at the ask.
+            if float(request.price or 0.0) >= ask:
+                status = "COMPLETE"
+                filled_quantity = request.quantity
+                pending_quantity = 0
+                average_price = float(ask)
+            # else: order rests OPEN (unfilled)
+        elif request.side == Side.BUY or request.order_type == "MARKET" or (request.side == Side.SELL and request.tag and request.tag.endswith("EXT")):
             status = "COMPLETE"
             filled_quantity = request.quantity
             pending_quantity = 0
@@ -62,6 +89,26 @@ class FakeLiveOrderClient:
         cancelled = replace(snapshot, status="CANCELLED")
         self.orders[order_id] = cancelled
         return cancelled
+
+    def modify_order(self, order_id: str, *, price: float, variety: str = "regular") -> OrderSnapshot:
+        self.modified_orders.append((order_id, float(price)))
+        snapshot = self.orders.get(order_id)
+        if snapshot is None:
+            return OrderSnapshot(order_id=order_id, status="OPEN", price=float(price))
+        updated = replace(snapshot, price=float(price))
+        # Re-evaluate the marketable fill at the new price (BUY LIMIT vs the ask).
+        if updated.side == Side.BUY.value and updated.order_type == "LIMIT":
+            ask = self._resolve_ask(OrderRequest(
+                symbol=snapshot.symbol, exchange=snapshot.exchange, side=Side.BUY,
+                order_type="LIMIT", quantity=snapshot.quantity, product="MIS", price=float(price),
+            ))
+            if ask is not None and float(price) >= ask:
+                updated = replace(
+                    updated, status="COMPLETE", filled_quantity=snapshot.quantity,
+                    pending_quantity=0, average_price=float(ask),
+                )
+        self.orders[order_id] = updated
+        return updated
 
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
         return self.orders.get(order_id)

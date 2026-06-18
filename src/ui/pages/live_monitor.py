@@ -1018,7 +1018,7 @@ def _render_setup_summary(values: LiveMonitorFormValues, kite_connected: bool, l
         ("Instrument", _instrument_label(values), _instrument_detail(values), "#1565c0"),
         ("Strategy", common.strategy_key.replace("_", " ").title(), f"EMA {common.fast_ema}/{common.slow_ema} | RR {common.rr:g}", "#7b1fa2"),
         ("Quantity", f"{common.effective_qty:,}", f"Max trades {common.max_trades} | Daily loss Rs {common.max_daily_loss:,.0f}", "#0f9d58"),
-        ("Entry Guard", f"+{execution.entry_bandwidth_points:g} pts", f"Wait {execution.entry_wait_timeout_seconds:g}s | Cushion {execution.tick_buffer_points:g} pts", "#ef6c00"),
+        ("Entry Guard", f"+{execution.entry_bandwidth_points:g} pts band", f"Max slip {execution.max_entry_slippage_points:g} pts | Fill {execution.entry_order_timeout_seconds:g}s", "#ef6c00"),
         ("Connection", "Kite OK" if kite_connected else "Kite Offline", f"Audit: {execution.audit_log_dir}", "#0f9d58" if kite_connected else "#d32f2f"),
     ]
     card_html = "".join(
@@ -1185,15 +1185,9 @@ def _render_execution_controls(execution: LiveExecutionFormValues) -> None:
     st.markdown("##### \uf1de Execution Parameters")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entry Bandwidth", f"{execution.entry_bandwidth_points:g} pts")
-    c2.metric("Entry Wait", f"{execution.entry_wait_timeout_seconds:g}s")
-    c3.metric("Max Slippage", f"{execution.max_entry_slippage_risk_fraction:g}× risk")
-    c4.metric("Order Poll", f"{execution.order_checks_per_second:g}/sec")
-
-    c5, c6, c7, c8 = st.columns(4)
-    c5.metric("Limit Cushion", f"{execution.tick_buffer_points:g} pts")
-    c6.metric("Entry Order", f"{execution.entry_order_timeout_seconds:g}s")
-    c7.metric("Exit Timeout", f"{execution.exit_timeout_seconds:g}s")
-    c8.metric("Stale Quote Limit", f"{execution.max_tick_age_seconds:g}s")
+    c2.metric("Max Slippage", f"{execution.max_entry_slippage_points:g} pts")
+    c3.metric("Entry Fill Timeout", f"{execution.entry_order_timeout_seconds:g}s")
+    c4.metric("Stop Buffer", f"{execution.software_stop_buffer_points:g} pts")
 
     with st.expander("Sidebar parameter snapshot", expanded=False):
         st.json(execution.__dict__)

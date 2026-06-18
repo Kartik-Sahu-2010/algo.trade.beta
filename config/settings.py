@@ -90,7 +90,24 @@ class LiveExecutionConfig(BaseSettings):
     """Paper/live execution controls that must be frozen at session start."""
     model_config = SettingsConfigDict(env_prefix="LIVE_", env_file=".env", extra="ignore")
 
-    entry_bandwidth_points: float = Field(default=1.5, ge=0)
+    entry_bandwidth_points: float = Field(
+        default=1.5,
+        ge=0,
+        description=(
+            "Headroom added above the latest ask when pricing the entry limit, so "
+            "the order stays marketable through tick-to-fill latency."
+        ),
+    )
+    max_entry_slippage_points: float = Field(
+        default=1.25,
+        ge=0,
+        description=(
+            "Hard ceiling on the entry limit = breakout + this many points. The BUY "
+            "limit is min(ask + entry_bandwidth_points, breakout + max_entry_slippage_points), "
+            "so a runaway price leaves the order unfilled (trade skipped) instead of "
+            "entering a degraded R:R. Replaces the old risk-fraction slippage for pricing."
+        ),
+    )
     max_entry_slippage_risk_fraction: float = Field(
         default=0.25,
         ge=0,
@@ -101,10 +118,20 @@ class LiveExecutionConfig(BaseSettings):
         ),
     )
     entry_wait_timeout_seconds: float = Field(default=10.0, ge=0)
-    price_check_interval_ms: int = Field(default=100, ge=10, le=1000)
+    price_check_interval_ms: int = Field(default=75, ge=10, le=1000)
     order_checks_per_second: float = Field(default=2.0, gt=0, le=20)
-    entry_order_timeout_seconds: float = Field(default=5.0, gt=0)
-    exit_timeout_seconds: float = Field(default=3.0, gt=0)
+    entry_order_timeout_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        description=(
+            "Per-stage entry fill window. Stage 1 rests the tight limit "
+            "min(ask + entry_bandwidth_points, breakout + max_entry_slippage_points) "
+            "for this long; if unfilled and the ask is still within the ceiling, the "
+            "order is repriced up to breakout + max_entry_slippage_points and waited "
+            "again for this long; still unfilled -> cancel and skip."
+        ),
+    )
+    exit_timeout_seconds: float = Field(default=2.0, gt=0)
     exit_retry_delay_seconds: float = Field(default=0.25, ge=0.05, le=2.0)
     force_exit_max_attempts: int = Field(
         default=3,
@@ -119,10 +146,27 @@ class LiveExecutionConfig(BaseSettings):
     )
     tick_buffer_points: float = Field(default=0.0, ge=0)
     software_stop_buffer_points: float = Field(
-        default=-0.25,
+        default=-0.05,
         ge=-100,
         le=0,
-        description="In software-stop mode, place the replacement sell limit at stop_loss plus this buffer.",
+        description=(
+            "In software-stop mode this buffer does two things: the stop trigger "
+            "fires at stop_loss + abs(buffer) and the replacement sell limit rests "
+            "at stop_loss + buffer. Smaller magnitude => the live stop triggers "
+            "closer to the real stop (less early-exit divergence vs backtest)."
+        ),
+    )
+    stop_limit_retries_before_market: int = Field(
+        default=2,
+        ge=0,
+        le=20,
+        description=(
+            "After this many unfilled software stop-limit retries, escalate the stop "
+            "exit to a protected MARKET sell. The fixed stop-limit (stop + buffer) "
+            "cannot fill in a fast gap-down (bid below the limit); escalating to market "
+            "guarantees the exit near the real price instead of resting unfilled until "
+            "the 15:15 force-exit. 0 = go straight to market on the first stop hit."
+        ),
     )
     max_tick_age_seconds: float = Field(default=2.0, gt=0)
     audit_log_dir: str = Field(default="logs/live")

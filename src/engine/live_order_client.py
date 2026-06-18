@@ -23,6 +23,9 @@ class LiveOrderClient(Protocol):
     def cancel_order(self, order_id: str, variety: str = "regular") -> OrderSnapshot:
         """Cancel an open order."""
 
+    def modify_order(self, order_id: str, *, price: float, variety: str = "regular") -> OrderSnapshot:
+        """Modify the limit price of an open order, returning the updated snapshot."""
+
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
         """Return the latest known order state."""
 
@@ -148,6 +151,18 @@ class KiteOrderClient:
             logger.error("[KITE ORDER] cancel failed order_id={}: {}", order_id, exc)
             raise BrokerError(f"Kite cancel failed: {exc}") from exc
         return OrderSnapshot(order_id=order_id, status="CANCELLED")
+
+    def modify_order(self, order_id: str, *, price: float, variety: str = "regular") -> OrderSnapshot:
+        self._assert_order_allowed()
+        logger.info("[KITE ORDER] modify order_id={} -> price={}", order_id, price)
+        if self.dry_run:
+            return OrderSnapshot(order_id=order_id, status="OPEN", price=float(price), status_message="dry_run modify")
+        try:
+            self._kite.modify_order(variety=variety, order_id=order_id, price=float(price))
+        except Exception as exc:
+            logger.error("[KITE ORDER] modify failed order_id={}: {}", order_id, exc)
+            raise BrokerError(f"Kite modify failed: {exc}") from exc
+        return self.get_order(order_id) or OrderSnapshot(order_id=order_id, status="OPEN", price=float(price))
 
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
         try:

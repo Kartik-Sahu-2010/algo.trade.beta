@@ -74,6 +74,7 @@ def _strategy_cfg(**kwargs) -> StrategyConfig:
 def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
     defaults = dict(
         entry_bandwidth_points=1.5,
+        max_entry_slippage_points=2.25,  # pin the entry ceiling independent of the shipping default
         max_entry_slippage_risk_fraction=0.25,
         entry_wait_timeout_seconds=0.02,
         price_check_interval_ms=10,
@@ -106,6 +107,9 @@ def _signal(side: Side = Side.BUY, entry: float = 155.0, stop: float = 145.0, ta
 def _executor(tmp_path, now=None, order_client=None, live_overrides=None, tick_size=0.05):
     tick_store = LatestTickStore()
     order_client = order_client or FakeLiveOrderClient()
+    # Model marketable fills: a BUY LIMIT fills at the live ask (price improvement).
+    order_client.tick_store = tick_store
+    order_client.token = TOKEN
     audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
     pinned_now = now or _ts("10:00")
     executor = LiveSignalExecutor(
@@ -151,6 +155,15 @@ class NeverFillsEntryClient(FakeLiveOrderClient):
             self.orders[snapshot.order_id] = pending
             return pending
         return snapshot
+
+    def modify_order(self, order_id: str, *, price: float, variety: str = "regular"):
+        # Broker never fills — a reprice only updates the price, the order stays OPEN.
+        self.modified_orders.append((order_id, float(price)))
+        snapshot = self.orders.get(order_id)
+        if snapshot is not None:
+            self.orders[order_id] = replace(snapshot, price=float(price))
+            return self.orders[order_id]
+        return super().modify_order(order_id, price=price, variety=variety)
 
 
 class RejectingEntryClient(FakeLiveOrderClient):
@@ -387,11 +400,15 @@ def test_entry_open_on_favorable_price(tmp_path):
 
 
 def test_entry_skipped_above_cap(tmp_path):
+    # breakout 155, max_entry_slippage_points 2.25 -> ceiling 157.25. ask 158 is
+    # above it, so the resting limit (157.25) never fills and the trade is skipped.
     executor, tick_store, order_client, _ = _executor(tmp_path)
-    tick_store.update(_tick(158.0, ask=158.0))  # cap is 157.5
+    tick_store.update(_tick(158.0, ask=158.0))
     result = executor.execute_signal(_signal())
     assert result.status == "SKIPPED"
-    assert order_client.requests == []
+    # A resting limit WAS placed (capped at the ceiling) but did not fill.
+    assert [r.order_type for r in order_client.requests] == ["LIMIT"]
+    assert order_client.requests[0].price == pytest.approx(157.25)
 
 
 def test_entry_skipped_no_tick(tmp_path):

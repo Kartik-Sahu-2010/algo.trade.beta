@@ -286,6 +286,9 @@ def _candle_formation_ok(candles: list[dict], b: int, timeframe: str = DEFAULT_T
 def _build_runner(cfg: StrategyConfig, live_cfg: LiveExecutionConfig, clock):
     tick_store = LatestTickStore()
     order_client = FakeLiveOrderClient()
+    # Model marketable fills: a BUY LIMIT fills at the live ask (price improvement).
+    order_client.tick_store = tick_store
+    order_client.token = TOKEN
     audit = NullAudit()
     inst = LiveInstrument(TOKEN, SYMBOL, "NFO", tick_size=0.05)
     executor = LiveSignalExecutor(cfg, live_cfg, tick_store, order_client, audit,

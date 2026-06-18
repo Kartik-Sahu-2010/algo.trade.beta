@@ -95,12 +95,15 @@ def init_live_form_defaults() -> None:
     set_default("live_data_source", saved.get("data_source"), "Kite Connect")
     set_default("live_csv_path", saved.get("csv_path"), "")
     set_default("live_entry_bandwidth_points", saved.get("entry_bandwidth_points"), cfg.entry_bandwidth_points, float)
+    set_default("live_max_entry_slippage_points", saved.get("max_entry_slippage_points"), cfg.max_entry_slippage_points, float)
     set_default("live_max_entry_slippage_risk_fraction", saved.get("max_entry_slippage_risk_fraction"), cfg.max_entry_slippage_risk_fraction, float)
     set_default("live_entry_wait_timeout_seconds", saved.get("entry_wait_timeout_seconds"), cfg.entry_wait_timeout_seconds, float)
+    set_default("live_price_check_interval_ms", saved.get("price_check_interval_ms"), cfg.price_check_interval_ms, int)
     set_default("live_order_checks_per_second", saved.get("order_checks_per_second"), cfg.order_checks_per_second, float)
     set_default("live_entry_order_timeout_seconds", saved.get("entry_order_timeout_seconds"), cfg.entry_order_timeout_seconds, float)
     set_default("live_exit_timeout_seconds", saved.get("exit_timeout_seconds"), cfg.exit_timeout_seconds, float)
     set_default("live_exit_retry_delay_seconds", saved.get("exit_retry_delay_seconds"), cfg.exit_retry_delay_seconds, float)
+    set_default("live_stop_limit_retries_before_market", saved.get("stop_limit_retries_before_market"), cfg.stop_limit_retries_before_market, int)
     set_default("live_tick_buffer_points", saved.get("tick_buffer_points"), cfg.tick_buffer_points, float)
     set_default("live_software_stop_buffer_points", saved.get("software_stop_buffer_points"), cfg.software_stop_buffer_points, _software_stop_buffer)
     set_default("live_max_tick_age_seconds", saved.get("max_tick_age_seconds"), cfg.max_tick_age_seconds, float)
@@ -170,12 +173,15 @@ def live_state_values() -> dict[str, object]:
         "data_source": str(st.session_state.get("live_data_source", "Kite Connect")),
         "csv_path": str(st.session_state.get("live_csv_path", "") or ""),
         "entry_bandwidth_points": float(st.session_state.get("live_entry_bandwidth_points", 1.5) or 1.5),
+        "max_entry_slippage_points": float(st.session_state.get("live_max_entry_slippage_points", 1.25) or 1.25),
         "max_entry_slippage_risk_fraction": float(st.session_state.get("live_max_entry_slippage_risk_fraction", 0.25) or 0.25),
         "entry_wait_timeout_seconds": float(st.session_state.get("live_entry_wait_timeout_seconds", 10.0) or 10.0),
+        "price_check_interval_ms": int(st.session_state.get("live_price_check_interval_ms", 75) or 75),
         "order_checks_per_second": float(st.session_state.get("live_order_checks_per_second", 2.0) or 2.0),
         "entry_order_timeout_seconds": float(st.session_state.get("live_entry_order_timeout_seconds", 5.0) or 5.0),
-        "exit_timeout_seconds": float(st.session_state.get("live_exit_timeout_seconds", 3.0) or 3.0),
+        "exit_timeout_seconds": float(st.session_state.get("live_exit_timeout_seconds", 2.0) or 2.0),
         "exit_retry_delay_seconds": float(st.session_state.get("live_exit_retry_delay_seconds", 0.25) or 0.25),
+        "stop_limit_retries_before_market": int(st.session_state.get("live_stop_limit_retries_before_market", 2) or 2),
         "tick_buffer_points": float(st.session_state.get("live_tick_buffer_points", 0.0) or 0.0),
         "software_stop_buffer_points": software_stop_buffer,
         "max_tick_age_seconds": float(st.session_state.get("live_max_tick_age_seconds", 2.0) or 2.0),

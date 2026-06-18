@@ -50,6 +50,7 @@ def _strategy_cfg(**kwargs) -> StrategyConfig:
 def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
     defaults = dict(
         entry_bandwidth_points=1.5,
+        max_entry_slippage_points=2.25,  # pin the entry ceiling so tests don't track the shipping default
         entry_wait_timeout_seconds=0.02,
         price_check_interval_ms=10,
         order_checks_per_second=20,
@@ -89,6 +90,9 @@ def _executor(
 ) -> tuple[LiveSignalExecutor, LatestTickStore, FakeLiveOrderClient, LiveCsvAuditLogger]:
     tick_store = LatestTickStore()
     order_client = order_client or FakeLiveOrderClient()
+    # Model marketable fills: a BUY LIMIT fills at the live ask (price improvement).
+    order_client.tick_store = tick_store
+    order_client.token = 12345
     audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
     pinned_now = now or _ts("10:00")
     executor = LiveSignalExecutor(
@@ -228,6 +232,16 @@ class EntryFillsDuringTimeoutCancelClient(FakeLiveOrderClient):
             return pending
         return snapshot
 
+    def modify_order(self, order_id: str, *, price: float, variety: str = "regular"):
+        # Broker still isn't filling — a reprice just changes the price, stays OPEN,
+        # so the entry timeout + cancel-race path is what gets exercised.
+        self.modified_orders.append((order_id, float(price)))
+        snapshot = self.orders.get(order_id)
+        if snapshot is not None:
+            self.orders[order_id] = replace(snapshot, price=float(price))
+            return self.orders[order_id]
+        return super().modify_order(order_id, price=price, variety=variety)
+
     def cancel_order(self, order_id: str, variety: str = "regular"):
         snapshot = self.orders.get(order_id)
         if snapshot is not None and snapshot.side == Side.BUY.value:
@@ -340,23 +354,43 @@ class TestLatestTickStore:
 
 
 class TestLiveSignalExecutor:
-    def test_skips_entry_when_price_stays_above_bandwidth_and_writes_csv(self, tmp_path):
-        # risk = 155 - 145 = 10; cap = 155 + max(1.5, 0.25 * 10) = 157.5
+    def test_skips_entry_when_price_runs_above_max_slippage(self, tmp_path):
+        # breakout 155, max_entry_slippage_points 2.25 -> hard ceiling 157.25.
+        # ask 158 is above the ceiling, so the resting limit (157.25) never fills
+        # and the trade is skipped on the fill timeout (no chasing into a bad fill).
         executor, tick_store, order_client, _audit = _executor(tmp_path)
+        order_client.market_ask = 158.0
         tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=158.0, best_ask=158.0, timestamp=_ts()))
 
         result = executor.execute_signal(_signal())
 
         assert result.status == "SKIPPED"
-        assert "stayed above entry cap" in result.reason
-        assert order_client.requests == []
+        # A resting limit WAS placed (capped at breakout + 2.25), then cancelled.
+        assert len(order_client.requests) == 1
+        assert order_client.requests[0].order_type == "LIMIT"
+        assert order_client.requests[0].price == pytest.approx(157.25)
         rows = _trade_rows(tmp_path)
-        assert [row["event_type"] for row in rows] == ["SIGNAL", "ENTRY_WAIT", "ENTRY_SKIPPED"]
-        assert rows[-1]["entry_cap"] == "157.5"
-        assert rows[-1]["live_buy_price"] == "158.0"
+        assert [row["event_type"] for row in rows] == ["SIGNAL", "ENTRY_PLACED", "ENTRY_SKIPPED"]
+
+    def test_marketable_limit_fills_when_ask_bounces_within_bandwidth(self, tmp_path):
+        # #8 regression: priced off a dip ask (154), but the ask bounces to 155.0
+        # before the order lands. The OLD code (limit = the dip ask, 154) would miss
+        # the fill; the new limit (dip 154 + 1.5 bandwidth = 155.5) clears the
+        # bounced ask, so it fills at 155.0.
+        executor, tick_store, order_client, _audit = _executor(tmp_path)
+        order_client.market_ask = 155.0
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+        result = executor.execute_signal(_signal())
+
+        assert result.status == "OPEN"
+        assert result.trade is not None
+        assert order_client.requests[0].price == pytest.approx(155.5)   # dip ask 154 + 1.5 bandwidth
+        assert result.trade.entry_price == pytest.approx(155.0)         # filled at the bounced ask
 
     def test_enters_when_favorable_price_is_below_strategy_entry(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path)
+        order_client.market_ask = 154.0
         tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
 
         result = executor.execute_signal(_signal())
@@ -367,7 +401,8 @@ class TestLiveSignalExecutor:
         assert result.trade.stop_loss == pytest.approx(145.0)
         assert result.trade.target == pytest.approx(185.0)
         assert [request.order_type for request in order_client.requests] == ["LIMIT", "LIMIT", "SL-M"]
-        assert order_client.requests[0].price == pytest.approx(154.0)
+        # limit = min(ask 154 + 1.5, breakout 155 + 2.25) = 155.5; fills at ask 154.
+        assert order_client.requests[0].price == pytest.approx(155.5)
 
         order_rows = _order_rows(tmp_path)
         entry_row = next(row for row in order_rows if row["order_role"] == "ENTRY")
@@ -812,10 +847,11 @@ class TestLiveSignalExecutor:
         assert executor.active_trade is None
         assert str(entry_result.trade.metadata["target_order_id"]) in order_client.cancelled_order_ids
 
-    def test_risk_relative_cap_admits_entry_a_fixed_band_would_skip(self, tmp_path):
-        # risk = 10 → cap = 155 + max(1.5, 0.25 * 10) = 157.5. 156.8 is above the old
-        # fixed 1.5-pt band (156.5) but inside the risk-relative band, so it now enters.
+    def test_entry_within_breakout_plus_max_slippage_fills(self, tmp_path):
+        # New pricing: hard ceiling = breakout 155 + max_entry_slippage_points 2.25
+        # = 157.25. ask 156.8 is inside the ceiling, so it enters and fills at the ask.
         executor, tick_store, order_client, _audit = _executor(tmp_path)
+        order_client.market_ask = 156.8
         tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=156.8, best_ask=156.8, timestamp=_ts()))
 
         result = executor.execute_signal(_signal())
@@ -823,6 +859,8 @@ class TestLiveSignalExecutor:
         assert result.status == "OPEN"
         assert result.trade is not None
         assert result.trade.entry_price == pytest.approx(156.8)
+        # limit = min(156.8 + 1.5, 155 + 2.25) = 157.25 — the hard ceiling binds.
+        assert order_client.requests[0].price == pytest.approx(157.25)
 
     def test_order_prices_are_rounded_to_valid_ticks(self, tmp_path):
         tick_store = LatestTickStore()
@@ -830,7 +868,7 @@ class TestLiveSignalExecutor:
         audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
         executor = LiveSignalExecutor(
             _strategy_cfg(),
-            _live_cfg(tmp_path, tick_buffer_points=0.03),
+            _live_cfg(tmp_path, entry_bandwidth_points=1.53),
             tick_store,
             order_client,
             audit,
@@ -838,6 +876,7 @@ class TestLiveSignalExecutor:
             now=lambda: _ts("10:00"),
             tick_size=0.05,
         )
+        order_client.market_ask = 154.00
         signal = Signal(
             timestamp=_ts(),
             symbol="NIFTY26JUN25000CE",
@@ -862,9 +901,10 @@ class TestLiveSignalExecutor:
         entry_req = order_client.requests[0]
         target_req = next(r for r in order_client.requests if r.order_type == "LIMIT" and r.side == Side.SELL)
         stop_req = next(r for r in order_client.requests if r.order_type == "SL-M")
-        # Entry BUY limit rounded DOWN (154.03 -> 154.00); never above the raw price.
+        # Entry BUY limit = min(154 + 1.53, 155 + 2.25) = 155.53, rounded DOWN to a
+        # valid tick (155.53 -> 155.50); never above the raw price.
         assert entry_req.order_type == "LIMIT" and entry_req.side == Side.BUY
-        assert entry_req.price == pytest.approx(154.00)
+        assert entry_req.price == pytest.approx(155.50)
         assert target_req.price == pytest.approx(185.15)
         assert stop_req.trigger_price == pytest.approx(145.05)
         assert stop_req.market_protection == pytest.approx(2.0)
@@ -1111,3 +1151,53 @@ class TestKiteOrderClientSafety:
         assert kite.placed_gtts[-1]["orders"] == orders
         assert deleted["trigger_id"] == "G123"
         assert kite.deleted_gtts == ["G123"]
+
+def test_software_stop_escalates_to_market_after_unfilled_limit_retries(tmp_path):
+    """A software stop-limit that can't fill (gap-down) escalates to a MARKET sell
+    after `stop_limit_retries_before_market` retries, instead of resting unfilled
+    at the fixed stop+buffer price until the 15:15 force-exit."""
+    tick_store = LatestTickStore()
+    order_client = FakeLiveOrderClient()
+    audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+    live_cfg = _live_cfg(tmp_path, software_exit_only=True, stop_limit_retries_before_market=2)
+    executor = LiveSignalExecutor(
+        _strategy_cfg(), live_cfg, tick_store, order_client, audit,
+        session_id="TESTSESSION", now=lambda: _ts("10:00"),
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    trade = executor.execute_signal(_signal()).trade
+    assert trade is not None
+
+    from src.core.enums import ExitReason
+    # Fewer retries than the threshold -> still a LIMIT exit.
+    trade.metadata["stop_limit_attempts"] = 0
+    assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.STOP_LOSS) is False
+    trade.metadata["stop_limit_attempts"] = 1
+    assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.STOP_LOSS) is False
+    # At/after the threshold -> escalate to MARKET.
+    trade.metadata["stop_limit_attempts"] = 2
+    assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.STOP_LOSS) is True
+    # Target never escalates via this path.
+    assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.TARGET) is False
+
+
+def test_entry_reprices_to_ceiling_and_fills_via_modify(tmp_path):
+    """Stage-1 tight limit doesn't fill (ask bounced above it) but the ask is still
+    within breakout + 2.25; the entry is MODIFIED up to the ceiling and fills there,
+    instead of being skipped."""
+    executor, tick_store, order_client, _audit = _executor(tmp_path)
+    # Ask seen for limit calc / reprice check = 154 -> stage-1 limit = min(155.5, 157.25) = 155.5.
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    # Actual fill ask = 156: stage-1 (155.5) can't fill, but the ceiling (157.25) can.
+    order_client.market_ask = 156.0
+
+    result = executor.execute_signal(_signal())
+
+    assert result.status == "OPEN"
+    assert result.trade is not None
+    assert result.trade.entry_price == pytest.approx(156.0)        # filled at the bounced ask
+    # It MODIFIED (not cancelled+replaced) the single entry order to the ceiling.
+    assert len(order_client.modified_orders) == 1
+    assert order_client.modified_orders[0][1] == pytest.approx(157.25)  # breakout 155 + 2.25
+    buy_orders = [r for r in order_client.requests if r.side == Side.BUY]
+    assert len(buy_orders) == 1                                    # only one entry order placed

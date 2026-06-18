@@ -100,54 +100,50 @@ class LiveSignalExecutor:
             self.audit.log_trade(self._signal_row(signal, token, "ENTRY_SKIPPED", duplicate_position_reason, entry_cap))
             return LiveExecutionResult(status="SKIPPED", reason=duplicate_position_reason)
 
-        initial_tick = self.tick_store.get(token)
-        if initial_tick is None or initial_tick.executable_buy_price > entry_cap:
-            reason = "Waiting for executable buy price to return inside entry cap"
-            logger.info(
-                "Live entry wait started session_id={} symbol={} token={} entry_cap={} initial_tick_price={} initial_tick_time={}",
-                self.session_id,
-                signal.symbol,
-                token,
-                entry_cap,
-                initial_tick.executable_buy_price if initial_tick else "",
-                initial_tick.timestamp.isoformat() if initial_tick else "",
-            )
-            self.audit.log_trade(self._signal_row(signal, token, "ENTRY_WAIT", reason, entry_cap, initial_tick))
-
+        # Entry pricing: place a marketable BUY limit off the latest fresh tick.
+        # There is no "wait for the price to return to a cap" poll any more — the
+        # resting limit order itself is the wait. The only reason to bail before
+        # placing is a stale or absent feed (we must price off a fresh tick).
         wait_result = self.tick_store.wait_for_match(
             token,
-            lambda tick: tick.executable_buy_price <= entry_cap,
+            lambda tick: tick.executable_buy_price > 0,
             self.live_config.entry_wait_timeout_seconds,
             self.live_config.price_check_interval_ms,
             self.live_config.max_tick_age_seconds,
         )
-
         if not wait_result.matched or wait_result.tick is None:
-            reason = self._entry_skip_reason(wait_result, entry_cap)
+            reason = "No fresh tick to price entry (feed stale or absent)"
             logger.warning(
-                "Live entry skipped after wait session_id={} symbol={} reason={} checks={} tick_price={} tick_time={}",
+                "Live entry skipped: no fresh tick session_id={} symbol={} checks={}",
                 self.session_id,
                 signal.symbol,
-                reason,
                 wait_result.checks,
-                wait_result.tick.executable_buy_price if wait_result.tick else "",
-                wait_result.tick.timestamp.isoformat() if wait_result.tick else "",
             )
             self.audit.log_trade(self._signal_row(signal, token, "ENTRY_SKIPPED", reason, entry_cap, wait_result.tick))
             return LiveExecutionResult(status="SKIPPED", reason=reason, checks=wait_result.checks, tick=wait_result.tick)
 
-        live_buy_price = wait_result.tick.executable_buy_price
-        # Round the BUY limit DOWN to a valid tick so Kite accepts it and we never pay above the cap.
+        last_ask = wait_result.tick.executable_buy_price
+        # Limit = lower of (ask + bandwidth) and (breakout + max slippage):
+        #   • ask + entry_bandwidth_points keeps the order marketable through
+        #     tick-to-fill latency so it actually fills near the ask;
+        #   • breakout + max_entry_slippage_points is the hard ceiling, so a
+        #     runaway price leaves the order resting (trade skipped) instead of
+        #     entering a degraded R:R.
+        # Rounded DOWN to a valid tick so we never exceed the ceiling.
         limit_price = round_to_tick(
-            min(entry_cap, live_buy_price + self.live_config.tick_buffer_points),
+            min(
+                last_ask + self.live_config.entry_bandwidth_points,
+                signal.entry_price + self.live_config.max_entry_slippage_points,
+            ),
             self.tick_size,
             "down",
         )
         logger.info(
-            "Live entry price matched session_id={} symbol={} live_buy_price={} limit_price={} checks={} tick_time={}",
+            "Live entry price computed session_id={} symbol={} last_ask={} breakout={} limit_price={} checks={} tick_time={}",
             self.session_id,
             signal.symbol,
-            live_buy_price,
+            last_ask,
+            signal.entry_price,
             limit_price,
             wait_result.checks,
             wait_result.tick.timestamp.isoformat(),
@@ -165,6 +161,17 @@ class LiveSignalExecutor:
         )
 
         entry_order = self._wait_for_terminal_order(entry_order, self.live_config.entry_order_timeout_seconds)
+
+        # Stage 2: if the tight limit did not fill and the market is still inside the
+        # hard ceiling (breakout + max_entry_slippage_points), escalate the entry
+        # limit up to that ceiling once — prefer a broker modify (keeps the order and
+        # saves the round-trip), with verified cancel + re-place as the fallback — and
+        # wait again. If the ask has already run past the ceiling we do not chase.
+        if entry_order is not None and not entry_order.is_terminal and not self._has_entry_fill(entry_order):
+            entry_order = self._reprice_entry_to_ceiling(
+                signal, token, entry_order, limit_price, entry_state_key, entry_context, wait_result.tick, entry_cap
+            )
+
         if entry_order and self._has_entry_fill(entry_order) and not entry_order.is_success:
             entry_order = self._finalize_partial_entry_order(entry_order, entry_context)
             return self._activate_filled_entry(
@@ -223,6 +230,70 @@ class LiveSignalExecutor:
             order_quantity,
             entry_state_key,
         )
+
+    def _reprice_entry_to_ceiling(
+        self,
+        signal: Signal,
+        token: int,
+        entry_order: OrderSnapshot,
+        current_limit: float,
+        entry_state_key: str,
+        entry_context: Mapping[str, Any],
+        tick: Optional[MarketTick],
+        entry_cap: float,
+    ) -> OrderSnapshot:
+        """Escalate an unfilled entry limit up to breakout + max_entry_slippage_points,
+        once, while the market is still inside that ceiling. Prefers a broker modify
+        (keeps the order/queue, saves a round-trip); falls back to verified cancel +
+        re-place. Any fill that races the modify/cancel is reused, never double-bought."""
+        ceiling = round_to_tick(
+            signal.entry_price + self.live_config.max_entry_slippage_points, self.tick_size, "down"
+        )
+        if current_limit >= ceiling:
+            return entry_order  # tight limit already at the ceiling — nothing to escalate
+
+        latest = self.tick_store.get(token)
+        current_ask = latest.executable_buy_price if latest is not None else None
+        if current_ask is None or current_ask > ceiling:
+            return entry_order  # price left the cap (or no fresh quote) — caller cancels & skips
+
+        try:
+            modified = self.order_client.modify_order(
+                entry_order.order_id, price=ceiling, variety=self.live_config.order_variety
+            )
+        except Exception as exc:
+            logger.warning(
+                "Entry modify to ceiling failed session_id={} symbol={} order_id={}: {}",
+                self.session_id, signal.symbol, entry_order.order_id, exc,
+            )
+            modified = None
+
+        if modified is not None:
+            self._state.record(entry_state_key, {
+                "role": "ENTRY", "order_id": modified.order_id, "status": modified.status,
+                "symbol": signal.symbol, "exchange": self.strategy_config.exchange,
+                "order_type": "LIMIT", "side": Side.BUY.value, "quantity": entry_order.quantity,
+                "price": ceiling, "trigger_price": None,
+            })
+            self.audit.log_trade(
+                self._signal_row(signal, token, "ENTRY_REPRICED", f"Entry limit raised to ceiling {ceiling:.2f}", entry_cap, tick, modified)
+            )
+            if self._has_entry_fill(modified) and modified.is_success:
+                return modified
+            return self._wait_for_terminal_order(modified, self.live_config.entry_order_timeout_seconds) or modified
+
+        # Fallback: verified cancel (reuse a racing fill) then place a fresh limit at the ceiling.
+        cancelled = self._cancel_entry_order_verified(entry_order, entry_context)
+        if self._has_entry_fill(cancelled):
+            return cancelled
+        new_request = self._entry_request(signal, entry_order.quantity, ceiling)
+        new_order = self._place_order_idempotent("ENTRY", entry_state_key, new_request, "Entry re-placed at ceiling", entry_context)
+        if new_order is None:
+            return cancelled
+        self.audit.log_trade(
+            self._signal_row(signal, token, "ENTRY_REPLACED", f"Entry re-placed at ceiling {ceiling:.2f}", entry_cap, tick, new_order)
+        )
+        return self._wait_for_terminal_order(new_order, self.live_config.entry_order_timeout_seconds) or new_order
 
     def _activate_filled_entry(
         self,
@@ -675,6 +746,15 @@ class LiveSignalExecutor:
     def _software_stop_exit_price(self, trade: Trade) -> float:
         return round_to_tick(trade.stop_loss + self.live_config.software_stop_buffer_points, self.tick_size, "nearest")
 
+    def _stop_exit_should_escalate_to_market(self, trade: Trade, reason: ExitReason) -> bool:
+        """A software stop escalates from LIMIT to MARKET once it has retried the
+        fixed stop-limit ``stop_limit_retries_before_market`` times without filling
+        (a gap-down leaves the limit unfillable). Only applies to software stops."""
+        if reason != ExitReason.STOP_LOSS or not self.live_config.software_exit_only:
+            return False
+        attempts = int(trade.metadata.get("stop_limit_attempts", 0))
+        return attempts >= self.live_config.stop_limit_retries_before_market
+
     def _resolved_exit_reason(self, trade: Trade, requested_reason: ExitReason, exit_order: OrderSnapshot) -> ExitReason:
         target_order_id = str(trade.metadata.get("target_order_id", ""))
         if requested_reason == ExitReason.STOP_LOSS and target_order_id and str(exit_order.order_id) == target_order_id:
@@ -870,7 +950,17 @@ class LiveSignalExecutor:
             if not self._delete_gtt_stop_backup(trade, instrument_token, "Software target fallback exit requested", required=True):
                 return None
 
-        stop_limit_exit = self.live_config.software_exit_only and reason == ExitReason.STOP_LOSS
+        # A software stop normally rests a LIMIT at stop + buffer. That limit can't
+        # fill in a fast gap-down (bid below the limit), so after a few unfilled
+        # retries we escalate to a protected MARKET sell to guarantee the exit near
+        # the real price instead of resting until the 15:15 square-off.
+        stop_attempts = int(trade.metadata.get("stop_limit_attempts", 0))
+        escalate_stop_to_market = self._stop_exit_should_escalate_to_market(trade, reason)
+        stop_limit_exit = (
+            self.live_config.software_exit_only
+            and reason == ExitReason.STOP_LOSS
+            and not escalate_stop_to_market
+        )
         request = OrderRequest(
             symbol=trade.symbol,
             exchange=self.strategy_config.exchange,
@@ -884,7 +974,12 @@ class LiveSignalExecutor:
             market_protection=self.live_config.market_protection_percent,
             tag=self._tag("EXT"),
         )
-        exit_description = "Software stop replacement limit placed" if stop_limit_exit else "Emergency market exit placed"
+        if escalate_stop_to_market:
+            exit_description = f"Software stop escalated to MARKET after {stop_attempts} unfilled limit retries"
+        elif stop_limit_exit:
+            exit_description = "Software stop replacement limit placed"
+        else:
+            exit_description = "Emergency market exit placed"
         emergency = self._place_order_idempotent(
             reason.value,
             self._trade_state_key(trade, reason.value),
@@ -901,6 +996,9 @@ class LiveSignalExecutor:
             cancelled = self._cancel_stale_exit_order(trade, resolved, reason, instrument_token)
             trade.metadata.pop("active_exit_order_id", None)
             trade.metadata.pop("active_exit_reason", None)
+            if stop_limit_exit:
+                # Count only unfilled stop-LIMIT retries; once escalated to MARKET we stop counting.
+                trade.metadata["stop_limit_attempts"] = stop_attempts + 1
             if cancelled is not None:
                 return cancelled
             return resolved

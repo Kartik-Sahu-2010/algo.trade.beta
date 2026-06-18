@@ -10,12 +10,15 @@ from src.ui.backtest.models import BacktestFormValues
 @dataclass(frozen=True)
 class LiveExecutionFormValues:
     entry_bandwidth_points: float
+    max_entry_slippage_points: float
     max_entry_slippage_risk_fraction: float
     entry_wait_timeout_seconds: float
+    price_check_interval_ms: int
     order_checks_per_second: float
     entry_order_timeout_seconds: float
     exit_timeout_seconds: float
     exit_retry_delay_seconds: float
+    stop_limit_retries_before_market: int
     tick_buffer_points: float
     software_stop_buffer_points: float
     max_tick_age_seconds: float

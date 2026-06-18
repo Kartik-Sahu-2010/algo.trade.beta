@@ -21,7 +21,7 @@ from src.ui.backtest.sidebar_components import render_kite_status, sidebar_headi
 from src.ui.live.models import LiveChartFormValues, LiveExecutionFormValues, LiveMonitorFormValues
 from src.ui.live.state import init_live_form_defaults, live_state_values, persist_current_live_state, save_live_form_state
 
-SOFTWARE_STOP_BUFFER_OPTIONS: list[float] = [-0.25, -0.5, -0.75, -1.0, -2.0, -5.0]
+SOFTWARE_STOP_BUFFER_OPTIONS: list[float] = [-0.05, -0.10, -0.25, -0.5, -0.75, -1.0, -2.0, -5.0]
 
 
 def render_sidebar() -> LiveMonitorFormValues:
@@ -455,87 +455,40 @@ def _data_source_controls(mode: TradingMode) -> tuple[str, str | None]:
 def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
     disabled = mode == TradingMode.BACKTEST
     with st.expander("\uf1de  Paper / Live Execution", expanded=mode != TradingMode.BACKTEST):
-        entry_bandwidth = st.number_input(
-            "Entry bandwidth pts",
-            min_value=0.0,
-            step=0.25,
-            key="live_entry_bandwidth_points",
-            disabled=disabled,
-            on_change=persist_current_live_state,
-            help="Floor for the live entry slippage band, in price points.",
-        )
-        max_entry_slippage_fraction = st.number_input(
-            "Max entry slippage (× risk)",
-            min_value=0.0,
-            step=0.05,
-            key="live_max_entry_slippage_risk_fraction",
-            disabled=disabled,
-            on_change=persist_current_live_state,
-            help=(
-                "Caps how far above the strategy entry a live fill may chase, as a "
-                "fraction of the trade's risk (entry − stop). Effective cap = entry + "
-                "max(bandwidth pts, fraction × risk). Bounds R:R degradation vs backtest."
-            ),
-        )
-        wait_col, order_timeout_col = st.columns(2)
-        with wait_col:
-            entry_wait = st.number_input(
-                "Entry wait sec",
+        ss = st.session_state
+        entry_col, slippage_col = st.columns(2)
+        with entry_col:
+            entry_bandwidth = st.number_input(
+                "Entry bandwidth pts",
                 min_value=0.0,
-                step=1.0,
-                key="live_entry_wait_timeout_seconds",
+                step=0.25,
+                key="live_entry_bandwidth_points",
                 disabled=disabled,
                 on_change=persist_current_live_state,
+                help="Headroom added above the live ask so the entry limit stays marketable through tick-to-fill latency.",
             )
-        with order_timeout_col:
-            entry_order_timeout = st.number_input(
-                "Entry order sec",
-                min_value=0.1,
-                step=0.5,
-                key="live_entry_order_timeout_seconds",
+        with slippage_col:
+            max_entry_slippage_points = st.number_input(
+                "Max slippage pts",
+                min_value=0.0,
+                step=0.25,
+                key="live_max_entry_slippage_points",
                 disabled=disabled,
                 on_change=persist_current_live_state,
+                help=(
+                    "Hard ceiling above the breakout. Live limit = min(ask + bandwidth, "
+                    "breakout + this); if price already ran past it the order rests "
+                    "unfilled and the trade is skipped (never chase a degraded R:R)."
+                ),
             )
-
-        order_poll = st.number_input(
-            "Order poll/sec",
-            min_value=0.5,
-            max_value=20.0,
+        entry_order_timeout = st.number_input(
+            "Entry fill timeout sec",
+            min_value=0.1,
             step=0.5,
-            key="live_order_checks_per_second",
+            key="live_entry_order_timeout_seconds",
             disabled=disabled,
             on_change=persist_current_live_state,
-        )
-
-        exit_col, retry_col = st.columns(2)
-        with exit_col:
-            exit_timeout = st.number_input(
-                "Exit timeout sec",
-                min_value=0.1,
-                step=0.5,
-                key="live_exit_timeout_seconds",
-                disabled=disabled,
-                on_change=persist_current_live_state,
-            )
-        with retry_col:
-            exit_retry_delay = st.number_input(
-                "Exit retry delay sec",
-                min_value=0.05,
-                max_value=2.0,
-                step=0.05,
-                key="live_exit_retry_delay_seconds",
-                disabled=disabled,
-                on_change=persist_current_live_state,
-            )
-
-        tick_buffer = st.number_input(
-            "Limit price cushion pts",
-            min_value=0.0,
-            step=0.05,
-            key="live_tick_buffer_points",
-            disabled=disabled,
-            on_change=persist_current_live_state,
-            help="Extra limit-order cushion after price is inside the entry cap. It never increases price above the cap.",
+            help="How long the entry limit rests before it is cancelled and the trade skipped.",
         )
         software_stop_buffer = st.selectbox(
             "Software stop buffer pts",
@@ -545,21 +498,6 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             disabled=disabled,
             on_change=persist_current_live_state,
             help="When software exits are ON, trigger = stop + abs(buffer) and limit = stop + buffer. Choose from: -0.25, -0.5, -0.75, -1.0, -2.0, -5.0 pts.",
-        )
-        max_tick_age = st.number_input(
-            "Stale quote limit sec",
-            min_value=0.1,
-            step=0.5,
-            key="live_max_tick_age_seconds",
-            disabled=disabled,
-            on_change=persist_current_live_state,
-            help="Ignore the latest WebSocket quote if it is older than this. This prevents entries/exits from using a stale price when ticks pause.",
-        )
-        audit_log_dir = st.text_input(
-            "Audit log dir",
-            key="live_audit_log_dir",
-            disabled=disabled,
-            on_change=persist_current_live_state,
         )
 
         software_exit_only = st.checkbox(
@@ -601,16 +539,20 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
 
     return LiveExecutionFormValues(
         entry_bandwidth_points=float(entry_bandwidth),
-        max_entry_slippage_risk_fraction=float(max_entry_slippage_fraction),
-        entry_wait_timeout_seconds=float(entry_wait),
-        order_checks_per_second=float(order_poll),
+        max_entry_slippage_points=float(max_entry_slippage_points),
+        # Hidden/internal knobs — sourced from persisted defaults, not the panel.
+        max_entry_slippage_risk_fraction=float(ss.get("live_max_entry_slippage_risk_fraction", 0.25) or 0.25),
+        entry_wait_timeout_seconds=float(ss.get("live_entry_wait_timeout_seconds", 10.0) or 10.0),
+        price_check_interval_ms=int(ss.get("live_price_check_interval_ms", 75) or 75),
+        order_checks_per_second=float(ss.get("live_order_checks_per_second", 2.0) or 2.0),
         entry_order_timeout_seconds=float(entry_order_timeout),
-        exit_timeout_seconds=float(exit_timeout),
-        exit_retry_delay_seconds=float(exit_retry_delay),
-        tick_buffer_points=float(tick_buffer),
+        exit_timeout_seconds=float(ss.get("live_exit_timeout_seconds", 2.0) or 2.0),
+        exit_retry_delay_seconds=float(ss.get("live_exit_retry_delay_seconds", 0.25) or 0.25),
+        stop_limit_retries_before_market=int(ss.get("live_stop_limit_retries_before_market", 2) or 2),
+        tick_buffer_points=float(ss.get("live_tick_buffer_points", 0.0) or 0.0),
         software_stop_buffer_points=float(software_stop_buffer),
-        max_tick_age_seconds=float(max_tick_age),
-        audit_log_dir=audit_log_dir,
+        max_tick_age_seconds=float(ss.get("live_max_tick_age_seconds", 2.0) or 2.0),
+        audit_log_dir=str(ss.get("live_audit_log_dir", "logs/live") or "logs/live"),
         software_exit_only=bool(software_exit_only),
         place_gtt_stop_backup=bool(place_gtt_stop_backup) if software_exit_only else False,
         place_target_order=bool(place_target),
