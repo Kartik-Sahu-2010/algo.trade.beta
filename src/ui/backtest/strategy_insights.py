@@ -414,6 +414,7 @@ def _strategy_config(
         force_exit_hour=int(values.force_exit_h),
         force_exit_minute=int(values.force_exit_m),
         quantity=int(values.effective_qty),
+        max_quantity=max(100, int(values.effective_qty)),
         max_trades_per_day=int(values.max_trades),
         max_daily_loss=float(values.max_daily_loss),
         max_capital_per_trade=float(values.max_capital),
