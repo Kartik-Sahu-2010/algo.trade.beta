@@ -49,7 +49,7 @@ def _collect_values(asset_type: str, opt_underlying: str, opt_expiry) -> Backtes
             on_change=persist_current_session_state,
         )
 
-    strategy_key, fast_ema, slow_ema, rr = strategy_controls()
+    strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points = strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         session_execution_controls(asset_type, lot_size)
     )
@@ -68,6 +68,7 @@ def _collect_values(asset_type: str, opt_underlying: str, opt_expiry) -> Backtes
         fast_ema=fast_ema,
         slow_ema=slow_ema,
         rr=rr,
+        max_stop_loss_points=max_stop_loss_points,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,

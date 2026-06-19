@@ -47,6 +47,16 @@ class StrategyConfig(BaseSettings):
     fast_ema_length: int = Field(default=20, ge=1, le=500)
     slow_ema_length: int = Field(default=50, ge=1, le=500)
     risk_reward: float = Field(default=4.0, gt=0)
+    max_stop_loss_points: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "Cap on stop distance in points (entry - stop). 0 disables the cap. "
+            "When the natural setup-low risk exceeds this, the stop is tightened to "
+            "entry - cap while the target stays anchored to the natural risk, so the "
+            "realised reward:risk improves rather than the target shrinking."
+        ),
+    )
 
     # --- Date/session ---
     use_date_filter: bool = True

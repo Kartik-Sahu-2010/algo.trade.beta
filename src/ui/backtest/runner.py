@@ -103,6 +103,7 @@ def _build_strategy_config(values: BacktestFormValues, instrument_token: int) ->
             fast_ema_length=values.fast_ema,
             slow_ema_length=values.slow_ema,
             risk_reward=values.rr,
+            max_stop_loss_points=float(values.max_stop_loss_points),
             wait_minutes_after_open=int(values.wait_min),
             force_exit_hour=int(values.force_exit_h),
             force_exit_minute=int(values.force_exit_m),

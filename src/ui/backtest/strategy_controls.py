@@ -7,7 +7,7 @@ from src.strategies.registry import DEFAULT_STRATEGY_KEY, list_strategy_definiti
 from src.ui.backtest.state import persist_current_session_state
 
 
-def strategy_controls() -> tuple[str, int, int, float]:
+def strategy_controls() -> tuple[str, int, int, float, float]:
     definitions = list_strategy_definitions()
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
@@ -32,7 +32,21 @@ def strategy_controls() -> tuple[str, int, int, float]:
             key="bt_rr",
             on_change=persist_current_session_state,
         )
-    return strategy_key, fast_ema, slow_ema, rr
+        max_stop_loss_points = st.number_input(
+            "Max Stop Loss (points, 0 = off)",
+            min_value=0.0,
+            max_value=500.0,
+            step=0.5,
+            key="bt_max_stop_loss_points",
+            on_change=persist_current_session_state,
+            help=(
+                "Cap on stop distance (entry - stop). When the setup-low risk is wider "
+                "than this, the stop is tightened to entry - cap while the target stays "
+                "where the full risk put it, improving the realised reward:risk. "
+                "0 disables the cap."
+            ),
+        )
+    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points
 
 
 def _ema_controls() -> tuple[int, int]:

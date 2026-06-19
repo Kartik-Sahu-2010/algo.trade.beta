@@ -51,6 +51,7 @@ def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
     defaults = dict(
         entry_bandwidth_points=1.5,
         max_entry_slippage_points=2.25,  # pin the entry ceiling so tests don't track the shipping default
+        software_stop_buffer_points=-1.0,  # pin the stop buffer so tests don't track the shipping default
         entry_wait_timeout_seconds=0.02,
         price_check_interval_ms=10,
         order_checks_per_second=20,
@@ -1179,6 +1180,27 @@ def test_software_stop_escalates_to_market_after_unfilled_limit_retries(tmp_path
     assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.STOP_LOSS) is True
     # Target never escalates via this path.
     assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.TARGET) is False
+
+
+def test_stop_loss_market_exit_escalates_immediately_when_retries_zero(tmp_path):
+    """`stop_limit_retries_before_market=0` (the 'Stop-loss MARKET exit' UI toggle)
+    escalates to a protected MARKET sell on the very first stop attempt, so a fast
+    gap-down exits at market instead of resting an unfillable limit."""
+    tick_store = LatestTickStore()
+    order_client = FakeLiveOrderClient()
+    audit = LiveCsvAuditLogger(tmp_path, trading_day=date(2026, 6, 15), async_write=False)
+    live_cfg = _live_cfg(tmp_path, software_exit_only=True, stop_limit_retries_before_market=0)
+    executor = LiveSignalExecutor(
+        _strategy_cfg(), live_cfg, tick_store, order_client, audit,
+        session_id="TESTSESSION", now=lambda: _ts("10:00"),
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    trade = executor.execute_signal(_signal()).trade
+    assert trade is not None
+
+    from src.core.enums import ExitReason
+    trade.metadata["stop_limit_attempts"] = 0
+    assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.STOP_LOSS) is True
 
 
 def test_entry_reprices_to_ceiling_and_fills_via_modify(tmp_path):

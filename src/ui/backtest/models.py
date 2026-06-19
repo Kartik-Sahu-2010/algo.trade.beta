@@ -32,6 +32,7 @@ class BacktestFormValues:
     fill_policy: str
     data_source: str
     csv_path: str | None
+    max_stop_loss_points: float = 0.0
     run_requested: bool = False
 
 

@@ -141,7 +141,7 @@ def _collect_common_values(
             on_change=persist_current_live_state,
         )
 
-    strategy_key, fast_ema, slow_ema, rr = _strategy_controls()
+    strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points = _strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         _session_execution_controls(asset_type, lot_size)
     )
@@ -160,6 +160,7 @@ def _collect_common_values(
         fast_ema=fast_ema,
         slow_ema=slow_ema,
         rr=rr,
+        max_stop_loss_points=max_stop_loss_points,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,
@@ -264,7 +265,7 @@ def _timeframe_selectbox() -> str:
     )
 
 
-def _strategy_controls() -> tuple[str, int, int, float]:
+def _strategy_controls() -> tuple[str, int, int, float, float]:
     definitions = list_strategy_definitions()
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
@@ -289,7 +290,21 @@ def _strategy_controls() -> tuple[str, int, int, float]:
             key="live_rr",
             on_change=persist_current_live_state,
         )
-    return strategy_key, fast_ema, slow_ema, rr
+        max_stop_loss_points = st.number_input(
+            "Max Stop Loss (points, 0 = off)",
+            min_value=0.0,
+            max_value=500.0,
+            step=0.5,
+            key="live_max_stop_loss_points",
+            on_change=persist_current_live_state,
+            help=(
+                "Cap on stop distance (entry - stop). When the setup-low risk is wider "
+                "than this, the stop is tightened to entry - cap while the target stays "
+                "where the full risk put it, improving the realised reward:risk. "
+                "0 disables the cap."
+            ),
+        )
+    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points
 
 
 def _ema_controls() -> tuple[int, int]:
@@ -507,6 +522,33 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
             on_change=persist_current_live_state,
             help="Monitor both target and stop in the worker, then place exactly one broker sell order when either level is hit. Prevents two independent Kite sell orders.",
         )
+        stop_loss_market_exit = st.checkbox(
+            "Stop-loss MARKET exit",
+            key="live_stop_loss_market_exit",
+            disabled=disabled or not software_exit_only,
+            on_change=persist_current_live_state,
+            help=(
+                "Fire a protected MARKET sell the instant the software stop triggers "
+                "(at stop + buffer) instead of resting a LIMIT at the stop price. A limit "
+                "can't fill in a fast gap-down, so the limit-retry path slips further before "
+                "escalating to market. Turn this on to exit immediately and minimise stop "
+                "slippage. Greys out the limit-retry count."
+            ),
+        )
+        stop_limit_retries = st.number_input(
+            "Stop limit retries before market",
+            min_value=0,
+            max_value=10,
+            step=1,
+            key="live_stop_limit_retries_before_market",
+            disabled=disabled or not software_exit_only or stop_loss_market_exit,
+            on_change=persist_current_live_state,
+            help=(
+                "How many times the software stop rests a LIMIT at stop+buffer before "
+                "escalating to a protected MARKET order. 0 = straight to market. Disabled "
+                "when 'Stop-loss MARKET exit' is on (which forces 0)."
+            ),
+        )
         place_gtt_stop_backup = st.checkbox(
             "GTT stop backup",
             key="live_place_gtt_stop_backup",
@@ -548,7 +590,7 @@ def _live_execution_controls(mode: TradingMode) -> LiveExecutionFormValues:
         entry_order_timeout_seconds=float(entry_order_timeout),
         exit_timeout_seconds=float(ss.get("live_exit_timeout_seconds", 2.0) or 2.0),
         exit_retry_delay_seconds=float(ss.get("live_exit_retry_delay_seconds", 0.25) or 0.25),
-        stop_limit_retries_before_market=int(ss.get("live_stop_limit_retries_before_market", 2) or 2),
+        stop_limit_retries_before_market=0 if stop_loss_market_exit else int(stop_limit_retries or 0),
         tick_buffer_points=float(ss.get("live_tick_buffer_points", 0.0) or 0.0),
         software_stop_buffer_points=float(software_stop_buffer),
         max_tick_age_seconds=float(ss.get("live_max_tick_age_seconds", 2.0) or 2.0),

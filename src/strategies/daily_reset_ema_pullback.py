@@ -177,7 +177,13 @@ class DailyResetEMAPullbackStrategy(BaseStrategy):
                     )
                     return None
 
+                # Target stays anchored to the natural setup-low risk; only the stop
+                # is tightened when the natural risk exceeds the configured cap.
                 target = c + risk * self.cfg.risk_reward
+                cap = self.cfg.max_stop_loss_points
+                stop_capped = cap > 0 and risk > cap
+                stop_loss = c - cap if stop_capped else self._setup_low
+                effective_risk = c - stop_loss
                 signal = Signal(
                     timestamp=ts,
                     symbol=self.cfg.symbol,
@@ -185,14 +191,16 @@ class DailyResetEMAPullbackStrategy(BaseStrategy):
                     signal_type=SignalType.ENTRY,
                     reason="Close broke pullback high after valid EMA pullback",
                     entry_price=c,
-                    stop_loss=self._setup_low,
+                    stop_loss=stop_loss,
                     target=target,
                     metadata={
                         "ema20": ema20,
                         "ema50": ema50,
                         "pullback_high": self._pullback_high,
                         "setup_low": self._setup_low,
-                        "risk": risk,
+                        "risk": effective_risk,
+                        "natural_risk": risk,
+                        "stop_loss_capped": stop_capped,
                         "state_before": self._state.value,
                     },
                 )
@@ -202,12 +210,13 @@ class DailyResetEMAPullbackStrategy(BaseStrategy):
                 self._setup_low = float("inf")
                 self._pullback_bar_index = -1
                 logger.info(
-                    "BUY signal at {}  entry={:.2f}  sl={:.2f}  target={:.2f}  risk={:.2f}",
+                    "BUY signal at {}  entry={:.2f}  sl={:.2f}  target={:.2f}  risk={:.2f}{}",
                     ts,
                     c,
                     signal.stop_loss,
                     target,
-                    risk,
+                    effective_risk,
+                    f"  (capped from {risk:.2f})" if stop_capped else "",
                 )
                 return signal
 

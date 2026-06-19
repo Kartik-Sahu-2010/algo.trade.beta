@@ -51,6 +51,7 @@ def init_form_defaults() -> None:
     set_default("bt_fast_ema", saved.get("fast_ema"), int)
     set_default("bt_slow_ema", saved.get("slow_ema"), int)
     set_default("bt_rr", saved.get("rr"), float)
+    set_default("bt_max_stop_loss_points", saved.get("max_stop_loss_points"), float)
     set_default("bt_wait_min", saved.get("wait_min"), int)
     set_default("bt_force_exit_h", saved.get("force_exit_h"), int)
     set_default("bt_force_exit_m", saved.get("force_exit_m"), int)
@@ -78,6 +79,7 @@ def init_form_defaults() -> None:
         "bt_fast_ema": 20,
         "bt_slow_ema": 50,
         "bt_rr": 4.0,
+        "bt_max_stop_loss_points": 0.0,
         "bt_wait_min": 50,
         "bt_force_exit_h": 15,
         "bt_force_exit_m": 10,
@@ -117,6 +119,7 @@ def form_state_values(
     fast_ema: int,
     slow_ema: int,
     rr: float,
+    max_stop_loss_points: float = 0.0,
     from_date: date,
     to_date: date,
     wait_min: int,
@@ -144,6 +147,7 @@ def form_state_values(
         "fast_ema": int(fast_ema),
         "slow_ema": int(slow_ema),
         "rr": float(rr),
+        "max_stop_loss_points": float(max_stop_loss_points),
         "from_date": str(from_date),
         "to_date": str(to_date),
         "wait_min": int(wait_min),
@@ -187,6 +191,7 @@ def persist_current_session_state() -> None:
         "fast_ema": int(st.session_state.get("bt_fast_ema", 20) or 20),
         "slow_ema": int(st.session_state.get("bt_slow_ema", 50) or 50),
         "rr": float(st.session_state.get("bt_rr", 4.0) or 4.0),
+        "max_stop_loss_points": float(st.session_state.get("bt_max_stop_loss_points", 0.0) or 0.0),
         "from_date": str(st.session_state.get("bt_from_date", date.today() - timedelta(days=6))),
         "to_date": str(st.session_state.get("bt_to_date", date.today())),
         "wait_min": int(st.session_state.get("bt_wait_min", 50) or 50),

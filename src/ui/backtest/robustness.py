@@ -45,6 +45,7 @@ class SweepConfig:
     fast_ema: int
     slow_ema: int
     rr: float
+    max_stop_loss_points: float
     wait_min: int
     force_exit_h: int
     force_exit_m: int
@@ -60,7 +61,7 @@ def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
     return (
         values.opt_underlying, str(values.opt_expiry), int(values.opt_strike), int(strike_count),
         values.timeframe, str(values.from_date), str(values.to_date),
-        values.fast_ema, values.slow_ema, values.rr, values.wait_min,
+        values.fast_ema, values.slow_ema, values.rr, values.max_stop_loss_points, values.wait_min,
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
         values.fill_policy, values.strategy_key,
@@ -153,6 +154,7 @@ def _sweep_config(values: BacktestFormValues, strike_count: int) -> SweepConfig:
         fast_ema=values.fast_ema,
         slow_ema=values.slow_ema,
         rr=values.rr,
+        max_stop_loss_points=float(values.max_stop_loss_points),
         wait_min=int(values.wait_min),
         force_exit_h=int(values.force_exit_h),
         force_exit_m=int(values.force_exit_m),
@@ -186,6 +188,7 @@ def _run_series_trades(provider, cfg: SweepConfig, strike: float, opt_type: str,
         fast_ema_length=cfg.fast_ema,
         slow_ema_length=cfg.slow_ema,
         risk_reward=cfg.rr,
+        max_stop_loss_points=cfg.max_stop_loss_points,
         wait_minutes_after_open=cfg.wait_min,
         force_exit_hour=cfg.force_exit_h,
         force_exit_minute=cfg.force_exit_m,

@@ -257,6 +257,7 @@ def _strategy_config_for_instrument(
         fast_ema_length=int(common.get("fast_ema", 20)),
         slow_ema_length=int(common.get("slow_ema", 50)),
         risk_reward=float(common.get("rr", 4.0)),
+        max_stop_loss_points=float(common.get("max_stop_loss_points", 0.0)),
         use_date_filter=True,
         from_date=_date_from_config(common.get("from_date"), date.today()),
         to_date=_date_from_config(common.get("to_date"), date.today()),

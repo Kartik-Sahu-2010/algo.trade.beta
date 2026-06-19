@@ -50,6 +50,7 @@ def worker_config_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
             "fast_ema": common.fast_ema,
             "slow_ema": common.slow_ema,
             "rr": common.rr,
+            "max_stop_loss_points": common.max_stop_loss_points,
             "from_date": common.from_date,
             "to_date": common.to_date,
             "wait_min": common.wait_min,

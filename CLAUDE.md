@@ -121,10 +121,28 @@ mirror the backtest trade rules above, with these real-market adaptations. Keep 
   records PnL, and clears `active_trade`. Do **not** rely on broker intraday auto-square-off. The
   injectable `now` clock on the executor exists so this is testable; never replace it with wall-clock
   reads inside the monitor.
-- **Strategy runs on official candles only**: signals are executed from `KITE_HISTORICAL_RECONCILE`
-  candles, not WebSocket-built ones. A closed socket candle only updates the chart and pulls the next
-  reconcile forward (`socket_reconcile_settle_seconds`). Never route socket-built OHLC into
-  `process_snapshot` for execution.
+- **Candle source for execution depends on `execute_instant`**:
+  - **Default (`execute_instant=False`)** — signals execute from `KITE_HISTORICAL_RECONCILE` candles,
+    not WebSocket-built ones. A closed socket candle only updates the chart and pulls the next reconcile
+    forward by `socket_reconcile_settle_seconds`. This keeps live entries aligned with the backtest.
+  - **Opt-in (`execute_instant=True`, UI toggle "execute instant")** — the strategy runs on the
+    **socket-built candle the moment it closes** (`process_snapshot(..., ist_now())` at
+    `run_live_session.py:825`), for lowest latency. The periodic official reconcile still runs in the
+    background to verify/correct candles, but execution no longer waits for it. Tick-built OHLC can
+    differ slightly from Kite's official candle, so **live entries may diverge from the backtest** in
+    this mode. Today's sessions have run with this ON.
+  - **Reconcile cadence** = the candle timeframe: `reconcile_interval_seconds(interval)` =
+    `max(30, interval_minutes × 60)` (e.g. 60s for `minute`, 180s for `3minute`), overridable via
+    `historical_reconcile_interval_seconds`. The worker main loop ticks every 1s.
+- **Exit monitoring is tick-driven, not polled**: `monitor_trade_until_exit` blocks on
+  `LatestTickStore.wait_for_match`, which waits on a `threading.Condition`. Every inbound WebSocket tick
+  calls `notify_all()`, so the monitor reacts the instant a tick crosses target/stop — bounded only by
+  how fast Kite pushes ticks (~1/sec). `price_check_interval_ms` (default 75ms) is only the watchdog
+  ceiling for re-checking when no tick arrives; `max_tick_age_seconds` (default 2.0s) makes the monitor
+  ignore a stale feed rather than act on an old price. Stops fire a **market** order once breached, so
+  the trigger is near-instant but the fill price carries slippage — the stop is not guaranteed at level.
+  With `software_exit_only=True` and `place_protective_stop=False` (today's config) the only broker-side
+  safety net is the `place_gtt_stop_backup` GTT; there is no resting protective stop order.
 - **Entry cap is risk-relative**: `entry_cap = entry + max(entry_bandwidth_points,
   max_entry_slippage_risk_fraction × risk)`. Live fills at the candle close are unattainable, so the
   cap bounds adverse slippage relative to the trade's own risk. Backtest remains the idealised

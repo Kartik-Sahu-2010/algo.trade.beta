@@ -266,3 +266,45 @@ class TestStrategyStateTransitions:
         # position_size=1 → open trade exists → no entry
         signal = strat.on_candle(df, 2, 1)
         assert signal is None
+
+
+class TestMaxStopLossCap:
+    """entry=109, setup_low=95 → natural risk = 14 points, RR=4 → target = 165."""
+
+    def _signal(self, **cfg_kwargs):
+        cfg = _make_cfg(**cfg_kwargs)
+        strat = DailyResetEMAPullbackStrategy(cfg)
+        df = _make_df([
+            {"timestamp": _ts("2025-01-02", "09:15"), "open": 105, "high": 110, "low": 103, "close": 108, "ema3": 100.0, "ema5": 90.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:20"), "open": 105, "high": 107, "low": 95, "close": 96, "ema3": 100.0, "ema5": 90.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:25"), "open": 105, "high": 112, "low": 104, "close": 109, "ema3": 102.0, "ema5": 91.0, "volume": 1000},
+        ])
+        strat.on_candle(df, 0, 0)
+        strat.on_candle(df, 1, 0)
+        return strat.on_candle(df, 2, 0)
+
+    def test_cap_tightens_stop_but_keeps_target(self):
+        signal = self._signal(risk_reward=4.0, max_stop_loss_points=10.5)
+        assert signal is not None
+        # Stop pulled up to entry - cap; target unchanged at entry + natural_risk * RR.
+        assert signal.stop_loss == pytest.approx(98.5)  # 109 - 10.5
+        assert signal.target == pytest.approx(165.0)    # 109 + 14 * 4
+        assert signal.metadata["risk"] == pytest.approx(10.5)
+        assert signal.metadata["natural_risk"] == pytest.approx(14.0)
+        assert signal.metadata["stop_loss_capped"] is True
+        # Realised reward:risk is now better than the configured RR.
+        assert (signal.target - signal.entry_price) / (signal.entry_price - signal.stop_loss) > 4.0
+
+    def test_cap_disabled_when_zero(self):
+        signal = self._signal(risk_reward=4.0, max_stop_loss_points=0.0)
+        assert signal is not None
+        assert signal.stop_loss == pytest.approx(95.0)
+        assert signal.target == pytest.approx(165.0)
+        assert signal.metadata["stop_loss_capped"] is False
+
+    def test_cap_not_triggered_when_risk_below_cap(self):
+        signal = self._signal(risk_reward=4.0, max_stop_loss_points=20.0)
+        assert signal is not None
+        assert signal.stop_loss == pytest.approx(95.0)  # natural risk 14 < cap 20
+        assert signal.target == pytest.approx(165.0)
+        assert signal.metadata["stop_loss_capped"] is False
