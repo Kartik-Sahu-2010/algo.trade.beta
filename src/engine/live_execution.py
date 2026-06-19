@@ -720,6 +720,7 @@ class LiveSignalExecutor:
         snapshot = verified or cancelled or OrderSnapshot(order_id=order_id, status="CANCELLED")
         if snapshot.is_success:
             return self._report_fill_during_cancel(role, snapshot)
+        self._state.update_by_order_id(order_id, {"status": snapshot.normalized_status or "CANCELLED"})
         self.audit.log_order(self._order_row(role, snapshot, f"{role} order cancelled", context=context))
         return snapshot
 
@@ -1236,6 +1237,14 @@ class LiveSignalExecutor:
         if not opposite_order_id:
             return
 
+        existing = self._get_order_snapshot(opposite_order_id, f"{role} status lookup before opposite-cancel")
+        if existing is not None and existing.is_terminal and not existing.is_success:
+            # Already CANCELLED/REJECTED (commonly cancelled earlier in the stop flow):
+            # re-cancelling makes Kite reject it and logs a false "Failed to cancel" ERROR.
+            # A COMPLETE order still falls through to cancel-verify so a possible double sell
+            # is surfaced.
+            self._state.update_by_order_id(opposite_order_id, {"status": existing.normalized_status})
+            return
         self._cancel_order_verified(trade, opposite_order_id, role, instrument_token)
 
     def _wait_for_terminal_order(self, order: OrderSnapshot, timeout_seconds: float) -> Optional[OrderSnapshot]:

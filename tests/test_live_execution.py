@@ -1203,6 +1203,48 @@ def test_stop_loss_market_exit_escalates_immediately_when_retries_zero(tmp_path)
     assert executor._stop_exit_should_escalate_to_market(trade, ExitReason.STOP_LOSS) is True
 
 
+def test_opposite_cancel_persists_terminal_status_to_state_file(tmp_path):
+    """A resting target cancelled during a stop exit is marked CANCELLED in the
+    persisted order_state, not left at its stale placement status."""
+    executor, tick_store, order_client, _audit = _executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    trade = executor.execute_signal(_signal()).trade
+    assert trade is not None
+    target_id = trade.metadata["target_order_id"]
+    target_key = executor._trade_state_key(trade, "TARGET")
+    assert executor._state.get(target_key)["status"] != "CANCELLED"
+
+    from src.core.enums import ExitReason
+    executor._cancel_opposite_exit_order(trade, ExitReason.STOP_LOSS, 12345)
+
+    assert target_id in order_client.cancelled_order_ids
+    assert executor._state.get(target_key)["status"] == "CANCELLED"
+
+
+def test_opposite_cancel_skips_already_terminal_order_without_false_failure(tmp_path):
+    """When the target was already cancelled earlier in the stop flow, the post-fill
+    opposite-cancel must NOT re-cancel it (Kite rejects that and logs a false ERROR).
+    It records the terminal status instead and logs no failure."""
+    executor, tick_store, order_client, _audit = _executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    trade = executor.execute_signal(_signal()).trade
+    assert trade is not None
+    target_id = trade.metadata["target_order_id"]
+    target_key = executor._trade_state_key(trade, "TARGET")
+
+    # Target already cancelled at the broker (mirrors the cancel earlier in the stop flow).
+    order_client.cancel_order(target_id)
+    order_client.cancelled_order_ids.clear()
+
+    from src.core.enums import ExitReason
+    executor._cancel_opposite_exit_order(trade, ExitReason.STOP_LOSS, 12345)
+
+    assert target_id not in order_client.cancelled_order_ids        # no redundant cancel attempted
+    assert executor._state.get(target_key)["status"] == "CANCELLED"  # state still reconciled
+    failure_path = tmp_path / "2026-06-15" / "failure_audit_2026-06-15.csv"
+    assert not failure_path.exists() or _failure_rows(tmp_path) == []
+
+
 def test_entry_reprices_to_ceiling_and_fills_via_modify(tmp_path):
     """Stage-1 tight limit doesn't fill (ask bounced above it) but the ask is still
     within breakout + 2.25; the entry is MODIFIED up to the ceiling and fills there,

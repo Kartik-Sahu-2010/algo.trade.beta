@@ -43,6 +43,23 @@ class LiveOrderStateStore:
         self.write(data)
         return dict(record)
 
+    def update_by_order_id(self, order_id: str, updates: Mapping[str, Any]) -> None:
+        """Patch any persisted signal record matching ``order_id`` (e.g. mark a
+        resting order CANCELLED/COMPLETE after the fact). Order records are written
+        once at placement, so without this the local state file keeps the stale
+        placement status even after the order reaches a terminal state."""
+        if not order_id:
+            return
+        data = self.read()
+        signals = data.get("signals", {})
+        changed = False
+        for record in signals.values():
+            if str(record.get("order_id")) == str(order_id):
+                record.update({name: self._json_value(value) for name, value in updates.items()})
+                changed = True
+        if changed:
+            self.write(data)
+
     def get(self, key: str) -> dict[str, Any]:
         return dict(self.read().get("signals", {}).get(key, {}))
 

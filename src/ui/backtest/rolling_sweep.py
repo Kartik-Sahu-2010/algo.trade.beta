@@ -26,6 +26,7 @@ from src.engine.quant_analysis import DurabilityVerdict, aggregate_durability
 from src.ui.backtest.data import fetch_nfo_strikes, kite_credentials, resolve_nfo_token
 from src.ui.backtest.models import BacktestFormValues
 from src.ui.backtest.robustness import SweepConfig, _build_provider, _run_series_trades, _sweep_config
+from src.ui.components.metrics_cards import estimate_trade_costs
 
 logger = get_logger(__name__)
 
@@ -81,7 +82,12 @@ def _daily_open_by_date(candles: pd.DataFrame) -> dict:
 
 
 def _series_pnls_by_date(trades: pd.DataFrame) -> dict:
-    """Group one strike/type series' closed-trade PnLs by entry date."""
+    """Group one strike/type series' closed trades by entry date.
+
+    Each date maps to ``{"pnls": ndarray, "cost": float}`` where ``cost`` is the
+    estimated round-trip charges (brokerage, STT, exchange, SEBI, GST, stamp) for
+    that day's trades, so the per-day ledger can show gross vs. net PnL.
+    """
     if trades is None or trades.empty or "pnl" not in trades.columns:
         return {}
     closed = trades.copy()
@@ -91,7 +97,13 @@ def _series_pnls_by_date(trades: pd.DataFrame) -> dict:
     if closed.empty:
         return {}
     closed["d"] = pd.to_datetime(closed["entry_time"]).dt.date
-    return {d: g["pnl"].astype(float).to_numpy() for d, g in closed.groupby("d")}
+    out: dict = {}
+    for d, g in closed.groupby("d"):
+        out[d] = {
+            "pnls": g["pnl"].astype(float).to_numpy(),
+            "cost": estimate_trade_costs(g)["total_cost"],
+        }
+    return out
 
 
 def _plan_day_strikes(open_price: float, strikes: list[int], offset_count: int) -> tuple[int, list[tuple[int, int]]]:
@@ -162,16 +174,21 @@ def run_rolling_atm_sweep(values: BacktestFormValues, offset_count: int) -> Roll
     days_traded = 0
     for d in sorted(day_plans):
         info = day_plans[d]
-        day_pnl = 0.0
+        day_gross = 0.0
+        day_cost = 0.0
         day_trades = 0
         day_wins = 0
         for strike, offset in info["plan"]:
             for opt_type in ("CE", "PE"):
-                pnls = series_pnls.get((strike, opt_type), {}).get(d)
-                if pnls is None or len(pnls) == 0:
+                entry = series_pnls.get((strike, opt_type), {}).get(d)
+                if entry is None:
+                    continue
+                pnls = entry["pnls"]
+                if len(pnls) == 0:
                     continue
                 buckets.setdefault((offset, opt_type), []).extend(pnls.tolist())
-                day_pnl += float(np.sum(pnls))
+                day_gross += float(np.sum(pnls))
+                day_cost += float(entry["cost"])
                 day_trades += int(len(pnls))
                 day_wins += int(np.sum(pnls > 0))
         if day_trades:
@@ -183,14 +200,16 @@ def run_rolling_atm_sweep(values: BacktestFormValues, offset_count: int) -> Roll
             "Strikes": len(info["plan"]),
             "Trades": day_trades,
             "Wins": day_wins,
-            "PnL (₹)": round(day_pnl, 2),
+            "Gross PnL (₹)": round(day_gross, 2),
+            "Costs (₹)": round(day_cost, 2),
+            "Net PnL (₹)": round(day_gross - day_cost, 2),
         })
 
     variants_input = _bucket_variants(buckets, offset_count)
     if not variants_input:
         return RollingSweepResult(
             verdict=aggregate_durability([]),
-            daily=pd.DataFrame(daily_rows),
+            daily=_daily_with_totals(daily_rows),
             days_traded=0,
             strikes_per_day=2 * offset_count + 1,
             note="No trades were produced on any planned strike across the period.",
@@ -199,10 +218,38 @@ def run_rolling_atm_sweep(values: BacktestFormValues, offset_count: int) -> Roll
     verdict = aggregate_durability(variants_input)
     return RollingSweepResult(
         verdict=verdict,
-        daily=pd.DataFrame(daily_rows),
+        daily=_daily_with_totals(daily_rows),
         days_traded=days_traded,
         strikes_per_day=2 * offset_count + 1,
     )
+
+
+def _daily_with_totals(daily_rows: list[dict]) -> pd.DataFrame:
+    """Build the per-day ledger DataFrame with a trailing TOTAL row summing each numeric column.
+
+    The TOTAL row leaves the non-additive label columns (Index Open, ATM Strike)
+    blank. To stay Arrow-serialisable each column must keep one dtype, so Date is
+    held as text and ATM Strike as a nullable integer.
+    """
+    df = pd.DataFrame(daily_rows)
+    if df.empty:
+        return df
+    df["Date"] = df["Date"].astype(str)
+    df["ATM Strike"] = df["ATM Strike"].astype("Int64")
+    total = {
+        "Date": "TOTAL",
+        "Index Open": np.nan,
+        "ATM Strike": pd.NA,
+        "Strikes": int(df["Strikes"].sum()),
+        "Trades": int(df["Trades"].sum()),
+        "Wins": int(df["Wins"].sum()),
+        "Gross PnL (₹)": round(float(df["Gross PnL (₹)"].sum()), 2),
+        "Costs (₹)": round(float(df["Costs (₹)"].sum()), 2),
+        "Net PnL (₹)": round(float(df["Net PnL (₹)"].sum()), 2),
+    }
+    out = pd.concat([df, pd.DataFrame([total])], ignore_index=True)
+    out["ATM Strike"] = out["ATM Strike"].astype("Int64")
+    return out
 
 
 def _fetch_series_pnls(provider, cfg: SweepConfig, underlying: str, strikes: list[int]) -> dict:

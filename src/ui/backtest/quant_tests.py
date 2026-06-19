@@ -32,6 +32,7 @@ from src.ui.backtest.rolling_sweep import (
     rolling_signature,
     run_rolling_atm_sweep,
 )
+from src.ui.components.sticky_tabs import sticky_tabs
 
 _RATING_COLOR = {
     RATING_EXCELLENT: "#15803d",
@@ -115,13 +116,17 @@ def render_quant_tests_tab(
     _render_legend()
 
     if values is not None and can_run_sweep(values):
-        fixed_tab, rolling_tab = st.tabs(["Fixed Strikes", "Rolling ATM (per-day)"])
-        with fixed_tab:
+        active = sticky_tabs(
+            ["Fixed Strikes", "Rolling ATM (per-day)"],
+            key=f"{key_prefix}_quant_tabs",
+            default="Fixed Strikes",
+        )
+        if active == "Fixed Strikes":
             _render_sweep_section(values, key_prefix)
             st.divider()
             with st.expander("This instrument only (single-strike durability)", expanded=False):
                 _render_single_durability(result, key_prefix)
-        with rolling_tab:
+        else:
             _render_rolling_section(values, key_prefix)
     else:
         _render_single_durability(result, key_prefix)
