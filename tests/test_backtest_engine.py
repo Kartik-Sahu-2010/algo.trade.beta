@@ -145,6 +145,153 @@ class TestBacktestEngine:
         row = result.trades.iloc[0]
         assert row["exit_reason"] == ExitReason.FORCE_EXIT.value
 
+    def test_dual_target_partial_then_force_exit(self):
+        """dual_target=True → ONE trade, 2 lots: 1 booked at R/2, 1 force-exited."""
+        base = _make_scenario_df()
+        # entry=109, SL=95, risk=14, rr=2 → full target=137, half (R/2) target=123
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 124, "low": 120, "close": 122, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "15:10"), "open": 124, "high": 126, "low": 123, "close": 125, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+
+        cfg = _cfg(dual_target=True)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        assert len(result.trades) == 1            # dual target must NOT add trades
+        row = result.trades.iloc[0]
+        assert int(row["quantity"]) == 2
+        assert bool(row["scaled_out"]) is True
+        assert float(row["first_target"]) == pytest.approx(123.0)
+        assert float(row["partial_exit_price"]) == pytest.approx(123.0)
+        assert float(row["partial_pnl"]) == pytest.approx(14.0)     # (123-109)*1
+        assert row["exit_reason"] == ExitReason.FORCE_EXIT.value
+        assert float(row["final_exit_price"]) == pytest.approx(125.0)
+        assert float(row["pnl"]) == pytest.approx(30.0)             # 14 + (125-109)*1
+
+    def test_dual_target_both_lots_hit_full_target(self):
+        """Candle reaching the full target books R/2 lot + full-target lot in one trade."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 138, "low": 109, "close": 135, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        assert len(result.trades) == 1
+        row = result.trades.iloc[0]
+        assert row["exit_reason"] == ExitReason.TARGET.value
+        assert float(row["pnl"]) == pytest.approx(42.0)             # +14 (R/2) + 28 (R)
+        assert float(row["r_multiple"]) == pytest.approx(1.5)
+
+    def test_dual_target_stop_before_partial(self):
+        """If stop is hit before R/2, both lots exit at stop — no partial booked."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 108, "high": 110, "low": 94, "close": 95, "ema3": 100.0, "ema5": 90.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, fill_policy=FillPolicy.CONSERVATIVE)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        assert len(result.trades) == 1
+        row = result.trades.iloc[0]
+        assert bool(row["scaled_out"]) is False
+        assert row["exit_reason"] == ExitReason.STOP_LOSS.value
+        assert float(row["pnl"]) == pytest.approx(-28.0)           # (95-109)*2
+
+    def test_dual_target_off_single_lot(self):
+        """dual_target default off → single lot, not scaled out."""
+        df = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 138, "low": 109, "close": 135, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+        ]
+        df = pd.concat([df, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg()
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+        assert len(result.trades) == 1
+        row = result.trades.iloc[0]
+        assert int(row["quantity"]) == 1
+        assert bool(row["scaled_out"]) is False
+
+    def test_dual_target_breakeven_protects_second_lot(self):
+        """After R/2 fills, the remaining lot's stop moves to entry (breakeven)."""
+        base = _make_scenario_df()
+        # entry=109, SL=95, risk=14, rr=2 → full target=137, R/2 target=123
+        extra = [
+            # Hits 123 → first lot books, stop moves to entry 109
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 124, "low": 120, "close": 122, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            # Drops to 108 (< entry 109 but > original SL 95) → remaining lot exits at BE 109
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 120, "high": 121, "low": 108, "close": 109, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_breakeven=True)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        assert len(result.trades) == 1
+        row = result.trades.iloc[0]
+        assert bool(row["scaled_out"]) is True
+        assert bool(row["breakeven_applied"]) is True
+        assert float(row["breakeven_stop"]) == pytest.approx(109.0)
+        assert row["exit_reason"] == ExitReason.BREAKEVEN.value
+        assert float(row["final_exit_price"]) == pytest.approx(109.0)
+        # First lot +14 (123), second lot 0 (exited at entry) → total 14.
+        assert float(row["pnl"]) == pytest.approx(14.0)
+        # Original stop is retained as the risk basis (not overwritten).
+        assert float(row["stop_loss"]) == pytest.approx(95.0)
+
+    def test_dual_target_breakeven_buffer(self):
+        """Breakeven buffer lifts the protected stop above entry."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 124, "low": 120, "close": 122, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 120, "high": 121, "low": 108, "close": 110, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_breakeven=True, breakeven_buffer_points=2.0)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert float(row["breakeven_stop"]) == pytest.approx(111.0)   # entry 109 + 2
+        assert row["exit_reason"] == ExitReason.BREAKEVEN.value
+        # First lot +14, second lot +2 (exit 111 vs entry 109) → total 16.
+        assert float(row["pnl"]) == pytest.approx(16.0)
+
+    def test_dual_target_breakeven_stop_before_partial_is_stop_loss(self):
+        """Breakeven on, but stop hit before R/2 → full 2-lot stop loss, BE never engages."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 108, "high": 110, "low": 94, "close": 95, "ema3": 100.0, "ema5": 90.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_breakeven=True)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert bool(row["scaled_out"]) is False
+        assert bool(row["breakeven_applied"]) is False
+        assert row["exit_reason"] == ExitReason.STOP_LOSS.value
+        assert float(row["pnl"]) == pytest.approx(-28.0)        # (95-109)*2
+
+    def test_dual_target_breakeven_off_uses_original_stop(self):
+        """Without breakeven, a post-R/2 dip below entry does NOT stop the second lot."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 124, "low": 120, "close": 122, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            # Dips to 108 (above original SL 95) — second lot survives, then full target
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 120, "high": 121, "low": 108, "close": 118, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:40"), "open": 118, "high": 138, "low": 117, "close": 137, "ema3": 105.0, "ema5": 94.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_breakeven=False)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert bool(row["breakeven_applied"]) is False
+        assert row["exit_reason"] == ExitReason.TARGET.value
+        assert float(row["pnl"]) == pytest.approx(42.0)              # +14 (R/2) + 28 (R)
+
     def test_conservative_fill_policy_stop_wins(self):
         """When both SL and target in same candle, CONSERVATIVE = stop first."""
         base = _make_scenario_df()

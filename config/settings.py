@@ -81,6 +81,35 @@ class StrategyConfig(BaseSettings):
     allow_short: bool = False
     mode: TradingMode = Field(default=TradingMode.BACKTEST)
     fill_policy: FillPolicy = Field(default=FillPolicy.CONSERVATIVE)
+    dual_target: bool = Field(
+        default=False,
+        description=(
+            "Scale-out. When true, each entry is taken with two lots (each of "
+            "`quantity`) sharing one stop: the first lot targets half the selected "
+            "risk:reward (R/2) and the second lot targets the full target. Modeled "
+            "as a single Trade with a partial exit, so it does not increase the trade "
+            "count. Honoured by backtest and by paper/live execution; live rests two "
+            "target limits (T1 at R/2, T2 at full) and books the first lot as a "
+            "partial. The breakeven add-on below stays backtest-only."
+        ),
+    )
+    dual_target_breakeven: bool = Field(
+        default=False,
+        description=(
+            "Dual-target add-on (backtest only). When the first lot's R/2 target fills, "
+            "move the remaining lot's stop to entry + breakeven_buffer_points. The "
+            "original stop is retained as the risk basis; only the remaining lot's exit "
+            "check uses the breakeven stop. No effect unless dual_target is on."
+        ),
+    )
+    breakeven_buffer_points: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "Points added above entry (BUY) when dual_target_breakeven moves the stop "
+            "to breakeven. 0 = exact entry (no buffer)."
+        ),
+    )
 
     # --- Risk ---
     max_daily_loss: float = Field(default=5000.0, gt=0)
@@ -143,6 +172,17 @@ class LiveExecutionConfig(BaseSettings):
     )
     exit_timeout_seconds: float = Field(default=2.0, gt=0)
     exit_retry_delay_seconds: float = Field(default=0.25, ge=0.05, le=2.0)
+    target_placement_wait_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=30,
+        description=(
+            "After placing a resting target LIMIT, wait up to this long for the broker to "
+            "confirm the order exists (resting/filled). If it never materialises "
+            "(rejected/errored) the lot is squared off at MARKET instead, so the position "
+            "is never left without a target on a failed placement."
+        ),
+    )
     force_exit_max_attempts: int = Field(
         default=3,
         ge=1,
@@ -188,7 +228,7 @@ class LiveExecutionConfig(BaseSettings):
         default=True,
         description="Monitor target/stop in software and place exactly one broker exit order when a level is hit.",
     )
-    place_gtt_stop_backup: bool = Field(default=True)
+    place_gtt_stop_backup: bool = Field(default=False)
     place_target_order: bool = Field(default=True)
     place_protective_stop: bool = Field(default=True)
     use_stop_market: bool = Field(default=True)

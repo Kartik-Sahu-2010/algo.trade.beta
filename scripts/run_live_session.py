@@ -276,7 +276,10 @@ def _strategy_config_for_instrument(
         fill_policy=FillPolicy(str(common.get("fill_policy", FillPolicy.CONSERVATIVE.value))),
         max_daily_loss=float(common.get("max_daily_loss", 5000.0)),
         max_capital_per_trade=float(common.get("max_capital", 100000.0)),
-        max_quantity=max(1, int(common.get("effective_qty") or common.get("qty") or 1)),
+        # Dual-target takes two lots, so allow up to 2× the base quantity.
+        max_quantity=max(1, int(common.get("effective_qty") or common.get("qty") or 1))
+        * (2 if bool(common.get("dual_target", False)) else 1),
+        dual_target=bool(common.get("dual_target", False)),
     )
 
 
@@ -337,7 +340,7 @@ def _live_execution_config(config: dict[str, Any]) -> LiveExecutionConfig:
         audit_log_dir=str(execution.get("audit_log_dir", "logs/live")),
         market_protection_percent=float(execution.get("market_protection_percent", 2.0)),
         software_exit_only=bool(execution.get("software_exit_only", True)),
-        place_gtt_stop_backup=bool(execution.get("place_gtt_stop_backup", True)),
+        place_gtt_stop_backup=bool(execution.get("place_gtt_stop_backup", False)),
         place_target_order=bool(execution.get("place_target_order", True)),
         place_protective_stop=bool(execution.get("place_protective_stop", True)),
         use_stop_market=bool(execution.get("use_stop_market", True)),

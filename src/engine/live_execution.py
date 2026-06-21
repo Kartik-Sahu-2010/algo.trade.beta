@@ -65,7 +65,8 @@ class LiveSignalExecutor:
         instrument_token: Optional[int] = None,
     ) -> LiveExecutionResult:
         token = instrument_token if instrument_token is not None else self.strategy_config.instrument_token
-        order_quantity = quantity if quantity is not None else self.strategy_config.quantity
+        base_quantity = quantity if quantity is not None else self.strategy_config.quantity
+        signal, order_quantity = self._apply_scale_out_plan(signal, base_quantity)
         entry_cap = self._entry_cap(signal)
         logger.info(
             "Live signal execution started session_id={} symbol={} token={} entry={} entry_cap={} stop={} target={} qty={}",
@@ -342,8 +343,40 @@ class LiveSignalExecutor:
             entry_order.order_id,
             entry_order.status,
         )
-        target_order = self._place_target_order(trade, token)
-        trade.metadata["target_order_id"] = target_order.order_id if target_order else ""
+        # Dual-target needs the full two-lot entry to have filled before it can scale
+        # out one lot. If only part of the entry filled, fall back to a single target
+        # for whatever filled, so we never rest a scale order we can't cover.
+        scale_qty = int(trade.metadata.get("scale_out_qty", 0))
+        if scale_qty > 0 and filled_quantity < 2 * scale_qty:
+            logger.warning(
+                "Dual-target entry only partially filled session_id={} trade_id={} filled={} expected={}; disabling scale-out",
+                self.session_id, trade.trade_id, filled_quantity, 2 * scale_qty,
+            )
+            trade.metadata["scale_out_qty"] = 0
+            scale_qty = 0
+
+        if scale_qty > 0:
+            target_order = self._place_dual_target_orders(trade, token, scale_qty)
+        else:
+            target_order = self._place_confirmed_target(
+                trade, token, quantity=trade.quantity, price=trade.target,
+                role="TARGET", state_role="TARGET", reason="Target limit order placed",
+            )
+            trade.metadata["target_order_id"] = target_order.order_id if target_order else ""
+            if self.live_config.place_target_order and target_order is None:
+                self._market_out_and_close(trade, token, "Target limit not confirmed within wait; flattened at market")
+
+        # If the target could not be placed, the position was flattened at market above.
+        if not trade.is_open:
+            self.active_trade = None
+            self.audit.log_trade(
+                self._trade_row(trade, token, "ENTRY_FLATTENED", "Target limit could not be placed; position squared off at market", tick, entry_order=entry_order)
+            )
+            return LiveExecutionResult(
+                status="CLOSED", reason=ExitReason.MANUAL.value, trade_id=trade.trade_id, trade=trade,
+                checks=checks, entry_order=entry_order, tick=tick,
+            )
+
         stop_order = None if self.live_config.software_exit_only else self._place_stop_order(trade, token)
         trade.metadata["stop_order_id"] = stop_order.order_id if stop_order else ""
         gtt_trigger_id = self._place_gtt_stop_backup(trade, token, tick)
@@ -435,6 +468,19 @@ class LiveSignalExecutor:
                 )
                 return LiveExecutionResult(status="TIMEOUT", reason="No target/stop tick before timeout", trade_id=trade.trade_id, trade=trade, checks=total_checks, tick=result.tick)
 
+            # Dual-target scale-out: a tick at/above R/2 (and above the stop) books the
+            # first lot; the remaining lot keeps running. A tick that gapped straight to
+            # the full target books T1 first, then falls through to close the runner (T2).
+            if (
+                self._scale_pending(trade)
+                and result.tick.last_price > self._software_stop_trigger_price(trade)
+                and result.tick.last_price >= float(trade.metadata["scale_out_target"])
+            ):
+                booked = self._book_live_partial(trade, token, result.tick)
+                if result.tick.last_price < trade.target or not booked:
+                    # Pure R/2 tag, or T1 not booked yet — keep monitoring (retry booking).
+                    continue
+
             exit_reason = self._exit_reason_for_tick(trade, result.tick)
             logger.info(
                 "Live exit trigger matched session_id={} trade_id={} symbol={} exit_reason={} ltp={} target={} stop={} tick_time={}",
@@ -472,7 +518,7 @@ class LiveSignalExecutor:
             resolved_exit_reason = self._resolved_exit_reason(trade, exit_reason, exit_order)
             exit_price = exit_order.average_price if exit_order and exit_order.average_price > 0 else reference_price
             self._delete_gtt_stop_backup(trade, token, f"{resolved_exit_reason.value} exit completed", required=False)
-            trade.close_trade(exit_price, self._now(), resolved_exit_reason, TradeStatus.CLOSED)
+            self._close_blended(trade, exit_price, self._now(), resolved_exit_reason, TradeStatus.CLOSED)
             self._cancel_opposite_exit_order(trade, resolved_exit_reason, token)
 
             if self.active_trade and self.active_trade.trade_id == trade.trade_id:
@@ -540,10 +586,20 @@ class LiveSignalExecutor:
             reference_price,
         )
 
+        # Dual-target: if the first lot's R/2 limit already filled, book it before
+        # squaring off so the runner-lot square-off is sized to one lot, not two
+        # (otherwise the market sell would oversell and flip the position short).
+        if self._scale_pending(trade):
+            t1_id = str(trade.metadata.get("target1_order_id", ""))
+            if t1_id:
+                t1_snap = self._get_order_snapshot(t1_id, "T1 status lookup at force-exit")
+                if t1_snap is not None and t1_snap.is_success:
+                    self._book_live_partial(trade, token, tick)
+
         gtt_stop_order = self._completed_gtt_stop_order(trade)
         if gtt_stop_order is not None:
             if gtt_stop_order.is_success:
-                trade.close_trade(gtt_stop_order.average_price or gtt_stop_order.price, self._now(), ExitReason.STOP_LOSS, TradeStatus.CLOSED)
+                self._close_blended(trade, gtt_stop_order.average_price or gtt_stop_order.price, self._now(), ExitReason.STOP_LOSS, TradeStatus.CLOSED)
                 if self.active_trade and self.active_trade.trade_id == trade.trade_id:
                     self.active_trade = None
                 self._persist_trade_state(trade)
@@ -568,7 +624,7 @@ class LiveSignalExecutor:
                 else ExitReason.STOP_LOSS
             )
             exit_price = already_filled.average_price if already_filled.average_price > 0 else reference_price
-            trade.close_trade(exit_price, self._now(), exit_reason, TradeStatus.CLOSED)
+            self._close_blended(trade, exit_price, self._now(), exit_reason, TradeStatus.CLOSED)
             if self.active_trade and self.active_trade.trade_id == trade.trade_id:
                 self.active_trade = None
             self._persist_trade_state(trade)
@@ -582,7 +638,7 @@ class LiveSignalExecutor:
             exchange=self.strategy_config.exchange,
             side=Side.SELL,
             order_type="MARKET",
-            quantity=trade.quantity,
+            quantity=self._open_quantity(trade),
             product=self.live_config.order_product,
             variety=self.live_config.order_variety,
             validity=self.live_config.order_validity,
@@ -650,7 +706,7 @@ class LiveSignalExecutor:
             return LiveExecutionResult(status="EXIT_PENDING", reason=reason, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=resolved, tick=tick)
 
         exit_price = resolved.average_price if resolved.average_price > 0 else reference_price
-        trade.close_trade(exit_price, self._now(), ExitReason.FORCE_EXIT, TradeStatus.CLOSED)
+        self._close_blended(trade, exit_price, self._now(), ExitReason.FORCE_EXIT, TradeStatus.CLOSED)
         if self.active_trade and self.active_trade.trade_id == trade.trade_id:
             self.active_trade = None
         self._persist_trade_state(trade)
@@ -667,24 +723,34 @@ class LiveSignalExecutor:
         return LiveExecutionResult(status="CLOSED", reason=ExitReason.FORCE_EXIT.value, trade_id=trade.trade_id, trade=trade, checks=total_checks, exit_order=resolved, tick=tick)
 
     def _cancel_protective_orders(self, trade: Trade, token: int) -> Optional[OrderSnapshot]:
-        """Cancel resting target/stop before a market square-off.
+        """Cancel resting target(s)/stop before a market square-off.
 
         Returns a protective order that is already COMPLETE so the caller does not
-        place a duplicate sell.
+        place a duplicate sell. A booked dual-target first lot (T1) is *not* a full
+        exit, so it never counts as ``already_filled`` — the runner lot still needs
+        squaring off.
         """
         already_filled: Optional[OrderSnapshot] = None
-        for role, key in (("TARGET", "target_order_id"), ("STOP", "stop_order_id")):
+        seen: set[str] = set()
+        for role, key in (
+            ("TARGET1", "target1_order_id"),
+            ("TARGET2", "target2_order_id"),
+            ("TARGET", "target_order_id"),
+            ("STOP", "stop_order_id"),
+        ):
             order_id = str(trade.metadata.get(key, ""))
-            if not order_id:
+            if not order_id or order_id in seen:
                 continue
+            seen.add(order_id)
             current = self._get_order_snapshot(order_id, f"{role} order status lookup failed before force-exit")
             if current is not None and current.is_success:
-                already_filled = already_filled or current
+                if role != "TARGET1":
+                    already_filled = already_filled or current
                 continue
             if current is not None and current.is_failed:
                 continue
             cancelled = self._cancel_order_verified(trade, order_id, role, token)
-            if cancelled is not None and cancelled.is_success:
+            if cancelled is not None and cancelled.is_success and role != "TARGET1":
                 already_filled = already_filled or cancelled
         return already_filled
 
@@ -725,7 +791,89 @@ class LiveSignalExecutor:
         return snapshot
 
     def _exit_tick_matches(self, trade: Trade, tick: MarketTick) -> bool:
-        return tick.last_price >= trade.target or tick.last_price <= self._software_stop_trigger_price(trade)
+        if tick.last_price >= trade.target or tick.last_price <= self._software_stop_trigger_price(trade):
+            return True
+        # Wake the monitor at R/2 so the first lot can be scaled out while the runner stays open.
+        return self._scale_pending(trade) and tick.last_price >= float(trade.metadata["scale_out_target"])
+
+    def _market_sell(self, trade: Trade, token: int, quantity: int, role: str, reason: str) -> Optional[OrderSnapshot]:
+        """Place an idempotent protected MARKET sell for ``quantity`` and wait for terminal status."""
+        request = OrderRequest(
+            symbol=trade.symbol,
+            exchange=self.strategy_config.exchange,
+            side=Side.SELL,
+            order_type="MARKET",
+            quantity=quantity,
+            product=self.live_config.order_product,
+            variety=self.live_config.order_variety,
+            validity=self.live_config.order_validity,
+            market_protection=self.live_config.market_protection_percent,
+            tag=self._tag(role[:3]),
+        )
+        order = self._place_order_idempotent(role, self._trade_state_key(trade, role), request, reason, self._trade_order_context(trade, token))
+        if order is None:
+            return None
+        return self._wait_for_terminal_order(order, self.live_config.exit_timeout_seconds) or order
+
+    def _book_live_partial(self, trade: Trade, token: int, tick: MarketTick) -> bool:
+        """Book the first lot at R/2 and keep the runner lot open. Returns True if booked.
+
+        Prefers the resting T1 limit's fill; if T1 has not filled it cancels T1 and
+        sells the lot at market so the partial is never dropped. On success it records
+        the realised partial PnL (mirroring the backtest blend) and shrinks the GTT
+        stop backup to the remaining lot.
+        """
+        scale_qty = int(trade.metadata.get("scale_out_qty", 0))
+        if scale_qty <= 0 or trade.metadata.get("scale_out_done"):
+            return True
+
+        t1_id = str(trade.metadata.get("target1_order_id", ""))
+        fill: Optional[OrderSnapshot] = None
+        if t1_id:
+            snap = self._get_order_snapshot(t1_id, "T1 status lookup for partial booking")
+            if snap is not None:
+                snap = self._wait_for_terminal_order(snap, self.live_config.exit_timeout_seconds) or snap
+                if snap.is_success:
+                    fill = snap
+                elif not snap.is_terminal:
+                    cancelled = self._cancel_order_verified(trade, t1_id, "TARGET1", token)
+                    if cancelled is not None and cancelled.is_success:
+                        fill = cancelled
+
+        if fill is None or not fill.is_success:
+            fill = self._market_sell(trade, token, scale_qty, "PARTIAL", "Scale-out first lot market sell (T1 unfilled)")
+
+        if fill is None or not fill.is_success:
+            self.audit.log_failure(
+                {
+                    "event_time": self._now(),
+                    "session_id": self.session_id,
+                    "mode": self.strategy_config.mode.value,
+                    "component": "ORDER_MANAGER",
+                    "severity": "CRITICAL",
+                    "reason": "Dual-target first lot could not be booked at R/2",
+                    "exception_type": "",
+                    "message": f"trade_id={trade.trade_id} scale_qty={scale_qty} t1_order_id={t1_id}",
+                    "recovery_action": "Check Kite order book/positions; the runner lot is still monitored for target/stop",
+                }
+            )
+            return False
+
+        fill_price = fill.average_price if fill.average_price > 0 else float(trade.metadata["scale_out_target"])
+        pnl = (fill_price - trade.entry_price) * scale_qty if trade.side == Side.BUY else (trade.entry_price - fill_price) * scale_qty
+        trade.metadata["scale_out_done"] = True
+        trade.metadata["partial_pnl"] = pnl
+        trade.metadata["partial_exit_price"] = fill_price
+        trade.metadata["partial_exit_time"] = self._now()
+        trade.metadata["partial_order_id"] = fill.order_id
+        logger.info(
+            "Live partial booked session_id={} trade_id={} symbol={} qty={} price={} pnl={} order_id={}",
+            self.session_id, trade.trade_id, trade.symbol, scale_qty, fill_price, pnl, fill.order_id,
+        )
+        self._reduce_gtt_after_partial(trade, token, tick)
+        self.audit.log_trade(self._trade_row(trade, token, "PARTIAL_BOOKED", f"Scale-out first lot booked at {fill_price:.2f}", tick, exit_order=fill))
+        self._persist_trade_state(trade)
+        return True
 
     def _exit_reason_for_tick(self, trade: Trade, tick: MarketTick) -> ExitReason:
         if tick.last_price >= trade.target:
@@ -779,6 +927,72 @@ class LiveSignalExecutor:
             }
         )
         return order
+
+    def _dual_target_enabled(self) -> bool:
+        return bool(getattr(self.strategy_config, "dual_target", False))
+
+    def _apply_scale_out_plan(self, signal: Signal, base_quantity: int) -> tuple[Signal, int]:
+        """Double the order quantity and stamp scale-out metadata when dual-target is on.
+
+        Mirrors the backtest ``_entry_with_scale_out``: two lots share one stop, the
+        first lot books at R/2 and the second rides to the full target. Live ignores
+        the breakeven add-on, so the stop never moves; only the open quantity shrinks
+        from two lots to one once the first lot is booked.
+        """
+        if not self._dual_target_enabled() or base_quantity <= 0:
+            return signal, base_quantity
+        half_target = round_to_tick((signal.entry_price + signal.target) / 2.0, self.tick_size, "nearest")
+        scaled = replace(
+            signal,
+            metadata={
+                **signal.metadata,
+                "scale_out_target": half_target,
+                "scale_out_qty": base_quantity,
+                "scale_out_done": False,
+            },
+        )
+        return scaled, base_quantity * 2
+
+    def _scale_pending(self, trade: Trade) -> bool:
+        return int(trade.metadata.get("scale_out_qty", 0)) > 0 and not trade.metadata.get("scale_out_done", False)
+
+    def _open_quantity(self, trade: Trade) -> int:
+        """Quantity still open: full size until the first lot books, then the remainder."""
+        scale_qty = int(trade.metadata.get("scale_out_qty", 0))
+        if scale_qty > 0 and trade.metadata.get("scale_out_done"):
+            return trade.quantity - scale_qty
+        return trade.quantity
+
+    def _close_blended(
+        self,
+        trade: Trade,
+        raw_exit_price: float,
+        exit_time: datetime,
+        reason: ExitReason,
+        status: TradeStatus = TradeStatus.CLOSED,
+    ) -> None:
+        """Close folding in any booked partial, mirroring the backtest blend.
+
+        The Trade carries its full (two-lot) quantity, so to keep
+        ``pnl = (exit - entry) * quantity`` consistent we close at a blended price
+        ``entry + total_pnl / quantity``. With no partial booked this equals
+        ``raw_exit_price`` exactly, so single-target trades are unaffected.
+        """
+        partial_pnl = float(trade.metadata.get("partial_pnl", 0.0))
+        scaled_qty = int(trade.metadata.get("scale_out_qty", 0)) if trade.metadata.get("scale_out_done") else 0
+        remaining_qty = trade.quantity - scaled_qty
+        if trade.side == Side.BUY:
+            remaining_pnl = (raw_exit_price - trade.entry_price) * remaining_qty
+        else:
+            remaining_pnl = (trade.entry_price - raw_exit_price) * remaining_qty
+        total_pnl = partial_pnl + remaining_pnl
+        if trade.quantity:
+            offset = total_pnl / trade.quantity
+            blended = trade.entry_price + offset if trade.side == Side.BUY else trade.entry_price - offset
+        else:
+            blended = raw_exit_price
+        trade.metadata["final_exit_price"] = raw_exit_price
+        trade.close_trade(blended, exit_time, reason, status)
 
     def _entry_cap(self, signal: Signal) -> float:
         """Maximum acceptable buy price for a live entry.
@@ -838,13 +1052,28 @@ class LiveSignalExecutor:
                 "quantity": trade.quantity,
                 "entry_order_id": trade.metadata.get("entry_order_id", ""),
                 "target_order_id": trade.metadata.get("target_order_id", ""),
+                "target1_order_id": trade.metadata.get("target1_order_id", ""),
+                "target2_order_id": trade.metadata.get("target2_order_id", ""),
                 "stop_order_id": trade.metadata.get("stop_order_id", ""),
                 "gtt_stop_trigger_id": trade.metadata.get("gtt_stop_trigger_id", ""),
+                "scale_out_qty": int(trade.metadata.get("scale_out_qty", 0)),
+                "scale_out_done": bool(trade.metadata.get("scale_out_done", False)),
+                "partial_pnl": float(trade.metadata.get("partial_pnl", 0.0)),
                 "exit_reason": trade.exit_reason.value if trade.exit_reason else "",
             },
         )
 
-    def _place_target_order(self, trade: Trade, instrument_token: int) -> Optional[OrderSnapshot]:
+    def _place_target_order(
+        self,
+        trade: Trade,
+        instrument_token: int,
+        *,
+        quantity: Optional[int] = None,
+        price: Optional[float] = None,
+        role: str = "TARGET",
+        state_role: str = "TARGET",
+        reason: str = "Target limit order placed",
+    ) -> Optional[OrderSnapshot]:
         if not self.live_config.place_target_order:
             return None
         request = OrderRequest(
@@ -852,20 +1081,121 @@ class LiveSignalExecutor:
             exchange=self.strategy_config.exchange,
             side=Side.SELL,
             order_type="LIMIT",
-            quantity=trade.quantity,
+            quantity=quantity if quantity is not None else trade.quantity,
             product=self.live_config.order_product,
             variety=self.live_config.order_variety,
             validity=self.live_config.order_validity,
-            price=trade.target,
+            price=price if price is not None else trade.target,
             tag=self._tag("TGT"),
         )
         return self._place_order_idempotent(
-            "TARGET",
-            self._trade_state_key(trade, "TARGET"),
+            role,
+            self._trade_state_key(trade, state_role),
             request,
-            "Target limit order placed",
+            reason,
             self._trade_order_context(trade, instrument_token),
         )
+
+    def _place_dual_target_orders(self, trade: Trade, instrument_token: int, scale_qty: int) -> Optional[OrderSnapshot]:
+        """Rest two target limits: T1 for the first lot at R/2, T2 for the remainder at full target.
+
+        ``target_order_id`` points at T2 (the final target) so the existing monitor /
+        force-exit machinery treats T2 as "the" target; ``target1_order_id`` /
+        ``target2_order_id`` track the legs explicitly. Returns the T2 snapshot (the
+        order whose fill closes the trade).
+        """
+        half_target = float(trade.metadata["scale_out_target"])
+        remaining_qty = trade.quantity - scale_qty
+        target1 = self._place_confirmed_target(
+            trade, instrument_token,
+            quantity=scale_qty, price=half_target,
+            role="TARGET1", state_role="TARGET1",
+            reason=f"Scale-out target (R/2 @ {half_target:.2f}) limit placed",
+        )
+        target2 = self._place_confirmed_target(
+            trade, instrument_token,
+            quantity=remaining_qty, price=trade.target,
+            role="TARGET2", state_role="TARGET2",
+            reason="Runner target (full) limit placed",
+        )
+        trade.metadata["target1_order_id"] = target1.order_id if target1 else ""
+        trade.metadata["target2_order_id"] = target2.order_id if target2 else ""
+        trade.metadata["target_order_id"] = target2.order_id if target2 else ""
+        if self.live_config.place_target_order and (target1 is None or target2 is None):
+            self._market_out_and_close(trade, instrument_token, "Target limit(s) not confirmed within wait; flattened at market")
+            return None
+        return target2
+
+    def _place_confirmed_target(
+        self,
+        trade: Trade,
+        instrument_token: int,
+        *,
+        quantity: int,
+        price: float,
+        role: str,
+        state_role: str,
+        reason: str,
+    ) -> Optional[OrderSnapshot]:
+        """Place a resting target LIMIT and confirm it exists within the wait window.
+
+        Returns the snapshot once the broker shows the order resting/filled. If the
+        order never materialises (rejected/errored) within ``target_placement_wait_seconds``
+        it returns ``None`` so the caller squares the lot off at market. Returns ``None``
+        immediately (no market fallback) when target placement is disabled by config.
+        """
+        if not self.live_config.place_target_order:
+            return None
+        order = self._place_target_order(
+            trade, instrument_token, quantity=quantity, price=price, role=role, state_role=state_role, reason=reason
+        )
+        deadline = monotonic() + self.live_config.target_placement_wait_seconds
+        while True:
+            if order is not None and not order.is_failed:
+                return order  # limit exists: resting OPEN (or already filled)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "Target limit not confirmed within {}s role={} trade_id={}; market fallback",
+                    self.live_config.target_placement_wait_seconds, role, trade.trade_id,
+                )
+                return None
+            sleep(min(0.2, remaining))
+            if order is None:
+                order = self._place_target_order(
+                    trade, instrument_token, quantity=quantity, price=price, role=role, state_role=state_role,
+                    reason=f"{reason} (retry after placement failure)",
+                )
+            else:
+                order = self._get_order_snapshot(order.order_id, f"{role} resting-limit existence check") or order
+
+    def _market_out_and_close(self, trade: Trade, instrument_token: int, reason_text: str) -> Optional[OrderSnapshot]:
+        """Cancel any resting target legs, square the open position at market, and close.
+
+        Used when a target limit cannot be placed: rather than hold a position with no
+        take-profit, the lot is flattened at market (the user's chosen fallback).
+        """
+        tick = self.tick_store.get(instrument_token)
+        reference_price = tick.executable_sell_price if tick and tick.executable_sell_price > 0 else trade.stop_loss
+        seen: set[str] = set()
+        for key, role in (("target1_order_id", "TARGET1"), ("target2_order_id", "TARGET2"), ("target_order_id", "TARGET")):
+            oid = str(trade.metadata.get(key, ""))
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            snap = self._get_order_snapshot(oid, f"{role} status before market-out")
+            if snap is not None and (snap.is_success or (snap.is_terminal and not snap.is_success)):
+                continue  # already filled or already terminal — nothing to cancel
+            self._cancel_order_verified(trade, oid, role, instrument_token)
+        self._delete_gtt_stop_backup(trade, instrument_token, reason_text, required=False)
+        exit_order = self._market_sell(trade, instrument_token, self._open_quantity(trade), role="PROT_FAIL", reason=reason_text)
+        exit_price = exit_order.average_price if exit_order and exit_order.average_price > 0 else reference_price
+        self._close_blended(trade, exit_price, self._now(), ExitReason.MANUAL, TradeStatus.CLOSED)
+        if self.active_trade and self.active_trade.trade_id == trade.trade_id:
+            self.active_trade = None
+        self._persist_trade_state(trade)
+        self.audit.log_trade(self._trade_row(trade, instrument_token, "PROTECTION_FAILED_EXIT", reason_text, tick, exit_order=exit_order))
+        return exit_order
 
     def _place_stop_order(self, trade: Trade, instrument_token: int) -> Optional[OrderSnapshot]:
         if not self.live_config.place_protective_stop:
@@ -967,7 +1297,7 @@ class LiveSignalExecutor:
             exchange=self.strategy_config.exchange,
             side=Side.SELL,
             order_type="LIMIT" if stop_limit_exit else "MARKET",
-            quantity=trade.quantity,
+            quantity=self._open_quantity(trade),
             product=self.live_config.order_product,
             variety=self.live_config.order_variety,
             validity=self.live_config.order_validity,
@@ -1027,9 +1357,72 @@ class LiveSignalExecutor:
         self.audit.log_order(self._order_row(reason.value, resolved, "Emergency market exit placed", context=context))
         return resolved
 
-    def _place_gtt_stop_backup(self, trade: Trade, instrument_token: int, tick: MarketTick) -> str:
+    def _reduce_gtt_after_partial(self, trade: Trade, instrument_token: int, tick: Optional[MarketTick]) -> None:
+        """Shrink the broker-side GTT stop backup to the remaining lot after T1 books.
+
+        Done as a single in-place ``modify_gtt`` (keeps the same trigger id, one broker
+        round-trip, one audit row) rather than delete + re-place, so the broker-side net
+        stays flat with the open position without churning the trigger.
+        """
+        if not self.live_config.place_gtt_stop_backup or not self.live_config.software_exit_only:
+            return
+        state_key = self._trade_state_key(trade, "GTT_STOP")
+        persisted = self._state.get(state_key)
+        trigger_id = str(trade.metadata.get("gtt_stop_trigger_id") or persisted.get("trigger_id") or "")
+        if not trigger_id or persisted.get("deleted"):
+            return
+        live_tick = tick or self.tick_store.get(instrument_token)
+        if live_tick is None:
+            logger.warning(
+                "No tick to modify reduced GTT after partial trade_id={}; leaving prior GTT until next exit",
+                trade.trade_id,
+            )
+            return
+        remaining = self._open_quantity(trade)
+        stop_limit = self._software_stop_exit_price(trade)
+        orders = [
+            {
+                "exchange": self.strategy_config.exchange,
+                "tradingsymbol": trade.symbol,
+                "transaction_type": Side.SELL.value,
+                "quantity": remaining,
+                "order_type": "LIMIT",
+                "product": self.live_config.order_product,
+                "price": stop_limit,
+            }
+        ]
+        try:
+            modified_id = self.order_client.modify_gtt(
+                trigger_id=trigger_id,
+                trigger_type="single",
+                symbol=trade.symbol,
+                exchange=self.strategy_config.exchange,
+                trigger_values=[trade.stop_loss],
+                last_price=live_tick.last_price,
+                orders=orders,
+            )
+        except Exception as exc:
+            logger.exception("GTT stop reduce-modify failed trade_id={} trigger_id={}: {}", trade.trade_id, trigger_id, exc)
+            self._log_failure(
+                component="GTT",
+                reason="GTT stop reduce-modify failed after scale-out",
+                exc=exc,
+                recovery_action="Broker-side GTT may still cover the original two lots; verify and reduce manually",
+                severity="ERROR",
+            )
+            self.audit.log_order(self._gtt_order_row(trade, instrument_token, trigger_id, "MODIFY_FAILED", f"GTT reduce-modify failed: {exc}", live_tick))
+            return
+        trade.metadata["gtt_stop_trigger_id"] = modified_id
+        self._state.record(state_key, {"trigger_id": modified_id, "quantity": remaining, "limit_price": stop_limit, "deleted": False})
+        self.audit.log_order(self._gtt_order_row(trade, instrument_token, modified_id, "MODIFIED", f"GTT stop reduced to {remaining} lot after scale-out", live_tick))
+        self.audit.log_trade(self._trade_row(trade, instrument_token, "GTT_STOP_MODIFIED", f"GTT stop reduced to {remaining} lot after scale-out", live_tick))
+
+    def _place_gtt_stop_backup(
+        self, trade: Trade, instrument_token: int, tick: MarketTick, quantity: Optional[int] = None
+    ) -> str:
         if not self.live_config.place_gtt_stop_backup or not self.live_config.software_exit_only:
             return ""
+        gtt_quantity = quantity if quantity is not None else trade.quantity
         state_key = self._trade_state_key(trade, "GTT_STOP")
         existing = self._state.get(state_key)
         existing_trigger_id = str(existing.get("trigger_id") or "")
@@ -1053,7 +1446,7 @@ class LiveSignalExecutor:
                 "exchange": self.strategy_config.exchange,
                 "tradingsymbol": trade.symbol,
                 "transaction_type": Side.SELL.value,
-                "quantity": trade.quantity,
+                "quantity": gtt_quantity,
                 "order_type": "LIMIT",
                 "product": self.live_config.order_product,
                 "price": stop_limit,
@@ -1090,7 +1483,7 @@ class LiveSignalExecutor:
                 "exchange": self.strategy_config.exchange,
                 "trigger_price": trade.stop_loss,
                 "limit_price": stop_limit,
-                "quantity": trade.quantity,
+                "quantity": gtt_quantity,
                 "deleted": False,
             },
         )
@@ -1226,26 +1619,36 @@ class LiveSignalExecutor:
 
     def _cancel_opposite_exit_order(self, trade: Trade, exit_reason: ExitReason, instrument_token: int) -> None:
         if exit_reason == ExitReason.TARGET:
-            opposite_order_id = str(trade.metadata.get("stop_order_id", ""))
-            role = "STOP"
+            opposites = [(str(trade.metadata.get("stop_order_id", "")), "STOP")]
         elif exit_reason == ExitReason.STOP_LOSS:
-            opposite_order_id = str(trade.metadata.get("target_order_id", ""))
-            role = "TARGET"
+            # A stop cancels both resting target legs (T1 at R/2 and T2 at full); for a
+            # single-target trade only target_order_id is set.
+            opposites = [
+                (str(trade.metadata.get("target1_order_id", "")), "TARGET1"),
+                (str(trade.metadata.get("target2_order_id", "")), "TARGET2"),
+                (str(trade.metadata.get("target_order_id", "")), "TARGET"),
+            ]
         else:
             return
 
-        if not opposite_order_id:
-            return
-
-        existing = self._get_order_snapshot(opposite_order_id, f"{role} status lookup before opposite-cancel")
-        if existing is not None and existing.is_terminal and not existing.is_success:
-            # Already CANCELLED/REJECTED (commonly cancelled earlier in the stop flow):
-            # re-cancelling makes Kite reject it and logs a false "Failed to cancel" ERROR.
-            # A COMPLETE order still falls through to cancel-verify so a possible double sell
-            # is surfaced.
-            self._state.update_by_order_id(opposite_order_id, {"status": existing.normalized_status})
-            return
-        self._cancel_order_verified(trade, opposite_order_id, role, instrument_token)
+        seen: set[str] = set()
+        for opposite_order_id, role in opposites:
+            if not opposite_order_id or opposite_order_id in seen:
+                continue
+            seen.add(opposite_order_id)
+            existing = self._get_order_snapshot(opposite_order_id, f"{role} status lookup before opposite-cancel")
+            if role == "TARGET1" and existing is not None and existing.is_success:
+                # A booked scale-out first lot is expected to be COMPLETE — not a double sell.
+                self._state.update_by_order_id(opposite_order_id, {"status": existing.normalized_status})
+                continue
+            if existing is not None and existing.is_terminal and not existing.is_success:
+                # Already CANCELLED/REJECTED (commonly cancelled earlier in the stop flow):
+                # re-cancelling makes Kite reject it and logs a false "Failed to cancel" ERROR.
+                # A COMPLETE order still falls through to cancel-verify so a possible double sell
+                # is surfaced.
+                self._state.update_by_order_id(opposite_order_id, {"status": existing.normalized_status})
+                continue
+            self._cancel_order_verified(trade, opposite_order_id, role, instrument_token)
 
     def _wait_for_terminal_order(self, order: OrderSnapshot, timeout_seconds: float) -> Optional[OrderSnapshot]:
         deadline = monotonic() + timeout_seconds

@@ -15,6 +15,7 @@ class FakeLiveOrderClient:
         self.orders: dict[str, OrderSnapshot] = {}
         self.gtts: dict[str, dict[str, Any]] = {}
         self.deleted_gtt_ids: list[str] = []
+        self.modified_gtt_ids: list[str] = []
         self.requests: list[OrderRequest] = []
         self.cancelled_order_ids: list[str] = []
         self.modified_orders: list[tuple[str, float]] = []
@@ -143,6 +144,30 @@ class FakeLiveOrderClient:
             "orders": [dict(order) for order in orders],
         }
         return trigger_id
+
+    def modify_gtt(
+        self,
+        trigger_id: str,
+        trigger_type: str,
+        symbol: str,
+        exchange: str,
+        trigger_values: list[float],
+        last_price: float,
+        orders: list[Mapping[str, Any]],
+    ) -> str:
+        self.modified_gtt_ids.append(str(trigger_id))
+        trigger = self.gtts.get(str(trigger_id))
+        if trigger is not None:
+            trigger["type"] = trigger_type
+            trigger["status"] = "active"
+            trigger["condition"] = {
+                "exchange": exchange,
+                "tradingsymbol": symbol,
+                "trigger_values": list(trigger_values),
+                "last_price": last_price,
+            }
+            trigger["orders"] = [dict(order) for order in orders]
+        return str(trigger_id)
 
     def delete_gtt(self, trigger_id: str) -> dict[str, object]:
         self.deleted_gtt_ids.append(str(trigger_id))

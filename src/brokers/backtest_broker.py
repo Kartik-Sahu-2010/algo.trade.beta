@@ -15,7 +15,7 @@ from src.core.logger import get_logger
 from typing import List, Optional
 
 from src.brokers.base import Broker
-from src.core.enums import ExitReason, FillPolicy, TradeStatus
+from src.core.enums import ExitReason, FillPolicy, Side, TradeStatus
 from src.core.models import Signal, Trade
 
 logger = get_logger(__name__)
@@ -108,41 +108,165 @@ class BacktestBroker(Broker):
 
         trade.exit_time = candle_timestamp
 
-        sl_hit = candle_low <= trade.stop_loss
+        # Effective stop: after a dual-target partial fill with breakeven enabled, the
+        # remaining lot's stop is the breakeven level; otherwise the original stop. The
+        # original `trade.stop_loss` is kept untouched so it stays the risk basis.
+        stop_level = trade.metadata.get("active_stop")
+        if stop_level is None:
+            stop_level = trade.stop_loss
+        stop_reason = (
+            ExitReason.BREAKEVEN if trade.metadata.get("breakeven_applied") else ExitReason.STOP_LOSS
+        )
+
+        sl_hit = candle_low <= stop_level
         tgt_hit = candle_high >= trade.target
         exit_policy = trade.metadata.get("exit_policy")
+        partial_hit = self._partial_target_hit(trade, candle_high)
 
         if is_force_exit:
-            self.exit_order(trade, candle_close, ExitReason.FORCE_EXIT)
+            if partial_hit:
+                self._book_partial(trade, candle_timestamp)
+            self._finalize_exit(trade, candle_close, ExitReason.FORCE_EXIT, candle_timestamp)
             return True
 
         if exit_policy == TARGET_OR_SLOW_EMA_CLOSE_EXIT:
             if tgt_hit:
-                self.exit_order(trade, trade.target, ExitReason.TARGET)
+                if partial_hit:
+                    self._book_partial(trade, candle_timestamp)
+                self._finalize_exit(trade, trade.target, ExitReason.TARGET, candle_timestamp)
                 return True
             if candle_slow_ema is not None and candle_close < candle_slow_ema:
-                self.exit_order(trade, candle_close, ExitReason.TREND_INVALID)
+                if partial_hit:
+                    self._book_partial(trade, candle_timestamp)
+                self._finalize_exit(trade, candle_close, ExitReason.TREND_INVALID, candle_timestamp)
                 return True
+            if partial_hit:
+                self._book_partial(trade, candle_timestamp)
             return False
 
         if sl_hit and tgt_hit:
-            # Same-candle conflict: apply fill policy
+            # Same-candle conflict: apply fill policy. CONSERVATIVE assumes the worst
+            # intrabar ordering, so the stop fills first and no partial is booked.
             if self.fill_policy == FillPolicy.CONSERVATIVE:
-                self.exit_order(trade, trade.stop_loss, ExitReason.STOP_LOSS)
+                self._finalize_exit(trade, stop_level, stop_reason, candle_timestamp)
             elif self.fill_policy == FillPolicy.OPTIMISTIC:
-                self.exit_order(trade, trade.target, ExitReason.TARGET)
+                if partial_hit:
+                    self._book_partial(trade, candle_timestamp)
+                self._finalize_exit(trade, trade.target, ExitReason.TARGET, candle_timestamp)
             else:
-                trade.close_trade(
-                    trade.stop_loss, candle_timestamp, ExitReason.STOP_LOSS, TradeStatus.AMBIGUOUS
+                self._finalize_exit(
+                    trade, stop_level, stop_reason, candle_timestamp, TradeStatus.AMBIGUOUS
                 )
             return True
 
         if sl_hit:
-            self.exit_order(trade, trade.stop_loss, ExitReason.STOP_LOSS)
+            self._finalize_exit(trade, stop_level, stop_reason, candle_timestamp)
             return True
 
         if tgt_hit:
-            self.exit_order(trade, trade.target, ExitReason.TARGET)
+            if partial_hit:
+                self._book_partial(trade, candle_timestamp)
+            self._finalize_exit(trade, trade.target, ExitReason.TARGET, candle_timestamp)
             return True
 
+        if partial_hit:
+            self._book_partial(trade, candle_timestamp)
+            return False
+
         return False
+
+    # ------------------------------------------------------------------
+    # Dual-target scale-out helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _partial_target_hit(trade: Trade, candle_high: float) -> bool:
+        target = trade.metadata.get("scale_out_target")
+        return (
+            target is not None
+            and not trade.metadata.get("scale_out_done", False)
+            and candle_high >= target
+        )
+
+    @staticmethod
+    def _book_partial(trade: Trade, candle_timestamp) -> None:
+        """Book one lot at the scale-out target as a realized partial exit."""
+        qty = int(trade.metadata.get("scale_out_qty", 0))
+        target = float(trade.metadata["scale_out_target"])
+        if trade.side == Side.BUY:
+            pnl = (target - trade.entry_price) * qty
+        else:
+            pnl = (trade.entry_price - target) * qty
+        trade.metadata["scale_out_done"] = True
+        trade.metadata["partial_pnl"] = pnl
+        trade.metadata["partial_exit_price"] = target
+        trade.metadata["partial_exit_time"] = candle_timestamp
+        logger.info(
+            "[BT] Partial exit  id={}  qty={}  price={:.2f}  pnl={:.2f}",
+            trade.trade_id,
+            qty,
+            target,
+            pnl,
+        )
+
+        # Move the remaining lot's stop to breakeven (entry +/- buffer) once the first
+        # lot is booked. The original stop_loss stays as the risk basis; only the
+        # remaining lot's exit check uses this active stop.
+        if trade.metadata.get("breakeven_on_partial"):
+            buffer = float(trade.metadata.get("breakeven_buffer", 0.0) or 0.0)
+            be_stop = trade.entry_price + buffer if trade.side == Side.BUY else trade.entry_price - buffer
+            trade.metadata["active_stop"] = be_stop
+            trade.metadata["breakeven_applied"] = True
+            trade.metadata["breakeven_stop"] = be_stop
+            logger.info(
+                "[BT] Stop moved to breakeven  id={}  stop={:.2f}",
+                trade.trade_id,
+                be_stop,
+            )
+
+    def _finalize_exit(
+        self,
+        trade: Trade,
+        exit_price: float,
+        reason: ExitReason,
+        candle_timestamp,
+        status: TradeStatus = TradeStatus.CLOSED,
+    ) -> Trade:
+        """
+        Close the remaining position at `exit_price`, folding in any booked partial.
+
+        The Trade is stored with its full quantity; to keep PnL = (exit - entry) *
+        quantity consistent we close at a blended price = entry + total_pnl / quantity.
+        For a non-scaled trade (no partial) the blended price equals `exit_price`, so
+        behaviour is identical to a plain exit.
+        """
+        partial_pnl = float(trade.metadata.get("partial_pnl", 0.0))
+        scaled_qty = (
+            int(trade.metadata.get("scale_out_qty", 0))
+            if trade.metadata.get("scale_out_done", False)
+            else 0
+        )
+        remaining_qty = trade.quantity - scaled_qty
+        if trade.side == Side.BUY:
+            remaining_pnl = (exit_price - trade.entry_price) * remaining_qty
+        else:
+            remaining_pnl = (trade.entry_price - exit_price) * remaining_qty
+        total_pnl = partial_pnl + remaining_pnl
+
+        if trade.quantity:
+            offset = total_pnl / trade.quantity
+            blended = trade.entry_price + offset if trade.side == Side.BUY else trade.entry_price - offset
+        else:
+            blended = exit_price
+
+        trade.metadata["final_exit_price"] = exit_price
+        trade.close_trade(blended, candle_timestamp, reason, status)
+        logger.info(
+            "[BT] Trade closed  id={}  exit={:.2f}  pnl={:.2f}  reason={}{}",
+            trade.trade_id,
+            exit_price,
+            trade.pnl,
+            reason.value,
+            "  (scaled)" if scaled_qty else "",
+        )
+        return trade

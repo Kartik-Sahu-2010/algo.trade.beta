@@ -55,6 +55,9 @@ class SweepConfig:
     max_capital: float
     fill_policy: str
     strategy_key: str
+    dual_target: bool = False
+    dual_target_breakeven: bool = False
+    breakeven_buffer_points: float = 0.0
 
 
 def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
@@ -64,7 +67,8 @@ def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
         values.fast_ema, values.slow_ema, values.rr, values.max_stop_loss_points, values.wait_min,
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
-        values.fill_policy, values.strategy_key,
+        values.fill_policy, values.strategy_key, bool(values.dual_target),
+        bool(values.dual_target_breakeven), float(values.breakeven_buffer_points),
     )
 
 
@@ -164,17 +168,32 @@ def _sweep_config(values: BacktestFormValues, strike_count: int) -> SweepConfig:
         max_capital=float(values.max_capital),
         fill_policy=values.fill_policy,
         strategy_key=values.strategy_key,
+        dual_target=bool(values.dual_target),
+        dual_target_breakeven=bool(values.dual_target_breakeven),
+        breakeven_buffer_points=float(values.breakeven_buffer_points),
     )
 
 
-def _run_series_trades(provider, cfg: SweepConfig, strike: float, opt_type: str, underlying: str) -> pd.DataFrame | None:
-    """Backtest one strike/type over the full range; return the raw trades DataFrame."""
+def _run_series_trades(
+    provider,
+    cfg: SweepConfig,
+    strike: float,
+    opt_type: str,
+    underlying: str,
+    dual_target: bool | None = None,
+) -> pd.DataFrame | None:
+    """Backtest one strike/type over the full range; return the raw trades DataFrame.
+
+    `dual_target` overrides ``cfg.dual_target`` when provided, so the rolling sweep can
+    run the same strikes both with and without scale-out for a side-by-side ledger.
+    """
     token = resolve_nfo_token(underlying, cfg.expiry, strike, opt_type)
     if token is None:
         return None
     candles = provider.get_historical_candles(token, cfg.from_date, cfg.to_date, cfg.timeframe)
     if candles is None or candles.empty:
         return None
+    use_dual = cfg.dual_target if dual_target is None else dual_target
 
     symbol = resolve_nfo_tradingsymbol(underlying, cfg.expiry, strike, opt_type) or f"{underlying}{int(strike)}{opt_type}"
     config = StrategyConfig(
@@ -199,6 +218,9 @@ def _run_series_trades(provider, cfg: SweepConfig, strike: float, opt_type: str,
         max_capital_per_trade=cfg.max_capital,
         fill_policy=FillPolicy(cfg.fill_policy),
         mode=TradingMode.BACKTEST,
+        dual_target=bool(use_dual),
+        dual_target_breakeven=bool(cfg.dual_target_breakeven),
+        breakeven_buffer_points=float(cfg.breakeven_buffer_points),
     )
     strategy = create_strategy(cfg.strategy_key, config)
     result = BacktestEngine(strategy, config).run(candles)

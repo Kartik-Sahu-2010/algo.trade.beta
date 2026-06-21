@@ -58,13 +58,18 @@ def test_series_pnls_grouped_by_entry_date_and_filtered_by_status():
             "entry_time": pd.to_datetime(
                 ["2026-06-09 09:30", "2026-06-09 10:30", "2026-06-10 09:30", "2026-06-10 11:00"]
             ),
+            "entry_price": [100.0, 100.0, 100.0, 100.0],
+            "exit_price": [105.0, 97.0, 102.0, 199.0],
+            "quantity": [1, 1, 1, 1],
         }
     )
     by_date = _series_pnls_by_date(trades)
     assert sorted(by_date) == [date(2026, 6, 9), date(2026, 6, 10)]
-    assert list(by_date[date(2026, 6, 9)]) == [5.0, -3.0]
+    # Each date now maps to {"pnls": ndarray, "cost": float}.
+    assert list(by_date[date(2026, 6, 9)]["pnls"]) == [5.0, -3.0]
+    assert "cost" in by_date[date(2026, 6, 9)]
     # OPEN trade is dropped; only the AMBIGUOUS one remains for 06-10.
-    assert list(by_date[date(2026, 6, 10)]) == [2.0]
+    assert list(by_date[date(2026, 6, 10)]["pnls"]) == [2.0]
 
 
 def test_bucket_variants_ordered_ce_then_pe():
@@ -126,9 +131,16 @@ class _FakeProvider:
         )
 
 
-def _fake_run_series_trades(_provider, _cfg, strike, opt_type, _underlying):
-    """Every needed strike trades once on each of the three days; PnL encodes the leg."""
+def _fake_run_series_trades(_provider, _cfg, strike, opt_type, _underlying, dual_target=False):
+    """Every needed strike trades once on each of the three days; PnL encodes the leg.
+
+    The dual-target variant returns a different PnL/qty so the with vs without ledgers
+    are distinguishable in the end-to-end test.
+    """
     base_pnl = 10.0 if opt_type == "CE" else -4.0
+    if dual_target:
+        base_pnl *= 1.5
+    qty = 2 if dual_target else 1
     rows = []
     for d in ("2026-06-09", "2026-06-10", "2026-06-11"):
         rows.append(
@@ -136,6 +148,9 @@ def _fake_run_series_trades(_provider, _cfg, strike, opt_type, _underlying):
                 "pnl": base_pnl,
                 "status": "CLOSED",
                 "entry_time": pd.Timestamp(f"{d} 10:00"),
+                "entry_price": 100.0,
+                "exit_price": 100.0 + base_pnl,
+                "quantity": qty,
             }
         )
     return pd.DataFrame(rows)
@@ -153,7 +168,9 @@ def _patched(monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.setattr(
-        rolling_sweep, "_sweep_config", lambda values, n: SimpleNamespace(expiry=values.opt_expiry)
+        rolling_sweep,
+        "_sweep_config",
+        lambda values, n: SimpleNamespace(expiry=values.opt_expiry, dual_target=False),
     )
     return fake_st
 
@@ -179,11 +196,24 @@ def test_rolling_sweep_end_to_end(_patched):
     # Three trading days, all traded, 3 strikes/day (ATM ±1).
     assert result.days_traded == 3
     assert result.strikes_per_day == 3
-    assert len(result.daily) == 3
-    assert set(result.daily["ATM Strike"]) == {23200, 23250, 23150}
+    # Per-day rows + a trailing TOTAL row.
+    days = result.daily[result.daily["Date"] != "TOTAL"]
+    assert len(days) == 3
+    assert set(days["ATM Strike"].dropna().astype(int)) == {23200, 23250, 23150}
     # 3 strikes × CE(win)/PE(loss) per day → 6 trades, 3 winners each day.
-    assert set(result.daily["Trades"]) == {6}
-    assert set(result.daily["Wins"]) == {3}
+    assert set(days["Trades"]) == {6}
+    assert set(days["Wins"]) == {3}
+
+    # Comparison ledger: primary is "without dual" (cfg.dual_target=False), alt is "with dual".
+    assert result.primary_dual_target is False
+    assert result.alt_dual_target is True
+    assert result.daily_alt is not None
+    alt_days = result.daily_alt[result.daily_alt["Date"] != "TOTAL"]
+    assert len(alt_days) == 3
+    # The dual-target variant returns different PnL, so the ledgers must differ.
+    primary_total = float(result.daily[result.daily["Date"] == "TOTAL"]["Gross PnL (₹)"].iloc[0])
+    alt_total = float(result.daily_alt[result.daily_alt["Date"] == "TOTAL"]["Gross PnL (₹)"].iloc[0])
+    assert primary_total != alt_total
 
     # Buckets pool by relative moneyness for both legs: 3 offsets × CE/PE = 6 variants.
     labels = {v.label for v in result.verdict.variants}

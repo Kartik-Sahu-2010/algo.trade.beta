@@ -7,7 +7,7 @@ from src.strategies.registry import DEFAULT_STRATEGY_KEY, list_strategy_definiti
 from src.ui.backtest.state import persist_current_session_state
 
 
-def strategy_controls() -> tuple[str, int, int, float, float]:
+def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]:
     definitions = list_strategy_definitions()
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
@@ -46,7 +46,51 @@ def strategy_controls() -> tuple[str, int, int, float, float]:
                 "0 disables the cap."
             ),
         )
-    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points
+        dual_target = st.checkbox(
+            "Dual target (scale-out, backtest only)",
+            key="bt_dual_target",
+            on_change=persist_current_session_state,
+            help=(
+                "Take each entry with two lots sharing one stop: the first lot exits "
+                "at half the selected Risk:Reward (R/2) and the second lot exits at the "
+                "full target. Stays one trade (partial exit), so the trade count is "
+                "unchanged. Backtest only — paper/live execution ignores this."
+            ),
+        )
+        dual_target_breakeven = st.checkbox(
+            "Dual target break-even",
+            key="bt_dual_target_breakeven",
+            on_change=persist_current_session_state,
+            disabled=not dual_target,
+            help=(
+                "When the first lot's R/2 target fills, move the remaining lot's stop "
+                "to the entry (Buy) price plus the buffer below — so the second lot "
+                "can only scratch or win. Requires Dual target."
+            ),
+        )
+        breakeven_buffer_points = st.slider(
+            "Break-even buffer (points, 0 = no buffer)",
+            min_value=0.0,
+            max_value=50.0,
+            step=0.5,
+            key="bt_breakeven_buffer_points",
+            on_change=persist_current_session_state,
+            disabled=not (dual_target and dual_target_breakeven),
+            help=(
+                "Points added above entry when the stop moves to breakeven. "
+                "0 = exact entry (pure breakeven, no buffer)."
+            ),
+        )
+    return (
+        strategy_key,
+        fast_ema,
+        slow_ema,
+        rr,
+        max_stop_loss_points,
+        dual_target,
+        dual_target_breakeven,
+        breakeven_buffer_points,
+    )
 
 
 def _ema_controls() -> tuple[int, int]:

@@ -75,6 +75,7 @@ def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
         max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
         software_exit_only=True,
+        place_gtt_stop_backup=True,  # pin ON independent of the shipping default (now False)
         software_stop_buffer_points=-0.25,
     )
     defaults.update(kwargs)

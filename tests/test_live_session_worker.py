@@ -126,7 +126,7 @@ def test_live_execution_config_defaults_market_protection_to_two_percent():
 
     assert live_config.market_protection_percent == 2.0
     assert live_config.software_exit_only is True
-    assert live_config.place_gtt_stop_backup is True
+    assert live_config.place_gtt_stop_backup is False  # GTT stop backup now defaults OFF
     assert live_config.software_stop_buffer_points == -1.0
 
 

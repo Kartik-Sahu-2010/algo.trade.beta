@@ -196,6 +196,14 @@ def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame, chart_end: objec
                     line=dict(color="red", width=1, dash="dash"),
                     row=1, col=1,
                 )
+            if pd.notna(line_end) and pd.notna(row.get("first_target")):
+                fig.add_shape(
+                    type="line",
+                    x0=row["entry_time"], x1=line_end,
+                    y0=row["first_target"], y1=row["first_target"],
+                    line=dict(color="orange", width=1, dash="dot"),
+                    row=1, col=1,
+                )
             if pd.notna(line_end) and pd.notna(row.get("target")):
                 fig.add_shape(
                     type="line",
@@ -205,7 +213,31 @@ def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame, chart_end: objec
                     row=1, col=1,
                 )
 
+    # T1 partial exit — on the candle where the R/2 lot actually filled.
+    if "scaled_out" in trades_df.columns and "partial_exit_time" in trades_df.columns:
+        partials = trades_df[
+            trades_df["scaled_out"].fillna(False).astype(bool)
+        ].dropna(subset=["partial_exit_time", "partial_exit_price"])
+        if not partials.empty:
+            fig.add_trace(
+                go.Scatter(
+                    x=partials["partial_exit_time"],
+                    y=partials["partial_exit_price"],
+                    mode="markers",
+                    name="T1 exit (R/2)",
+                    marker=dict(symbol="triangle-down", size=11, color="orange"),
+                    hovertemplate="T1 exit: %{y:.2f}<br>%{x}",
+                ),
+                row=1, col=1,
+            )
+
     if not exits.empty:
+        # Land the final marker on the real remaining-lot price, not the blended exit.
+        exits = exits.copy()
+        if "final_exit_price" in exits.columns:
+            exits["_exit_y"] = exits["final_exit_price"].fillna(exits["exit_price"])
+        else:
+            exits["_exit_y"] = exits["exit_price"]
         win_exits = exits[exits["pnl"] > 0] if "pnl" in exits.columns else exits
         loss_exits = exits[exits["pnl"] <= 0] if "pnl" in exits.columns else pd.DataFrame()
 
@@ -213,7 +245,7 @@ def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame, chart_end: objec
             fig.add_trace(
                 go.Scatter(
                     x=win_exits["exit_time"],
-                    y=win_exits["exit_price"],
+                    y=win_exits["_exit_y"],
                     mode="markers",
                     name="Exit (Win)",
                     marker=dict(symbol="triangle-down", size=12, color="cyan"),
@@ -225,7 +257,7 @@ def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame, chart_end: objec
             fig.add_trace(
                 go.Scatter(
                     x=loss_exits["exit_time"],
-                    y=loss_exits["exit_price"],
+                    y=loss_exits["_exit_y"],
                     mode="markers",
                     name="Exit (Loss)",
                     marker=dict(symbol="triangle-down", size=12, color="red"),
@@ -294,6 +326,8 @@ def render_lightweight_chart(
             trades_df["entry_time"] = _to_kolkata_wall_series(trades_df["entry_time"])
         if "exit_time" in trades_df.columns:
             trades_df["exit_time"] = _to_kolkata_wall_series(trades_df["exit_time"])
+        if "partial_exit_time" in trades_df.columns:
+            trades_df["partial_exit_time"] = _to_kolkata_wall_series(trades_df["partial_exit_time"])
 
     df["_t"] = df["timestamp"].apply(_to_lightweight_unix)
 
@@ -322,6 +356,8 @@ def render_lightweight_chart(
             exit_ok  = pd.notna(tr.get("exit_time"))  and pd.notna(tr.get("exit_price"))
             sl       = tr.get("stop_loss")
             tgt      = tr.get("target")
+            t1       = tr.get("first_target")
+            has_t1   = pd.notna(t1)
             pnl      = tr.get("pnl", 0) or 0
 
             if entry_ok and show_trades:
@@ -343,27 +379,70 @@ def render_lightweight_chart(
                     "text":     f"SL {sl:.0f}",
                     "size":     1,
                 })
+            # First target (R/2) dot — only present with dual-target scale-out
+            if entry_ok and show_target and has_t1:
+                markers.append({
+                    "time":     _to_lightweight_unix(tr["entry_time"]),
+                    "position": "aboveBar",
+                    "color":    "#fb8c00",
+                    "shape":    "circle",
+                    "text":     f"T1 {t1:.0f}",
+                    "size":     1,
+                })
             # Target dot — positioned aboveBar at the same entry candle
+            # (labelled T2 when a first/scale-out target is also shown)
             if entry_ok and show_target and pd.notna(tgt):
                 markers.append({
                     "time":     _to_lightweight_unix(tr["entry_time"]),
                     "position": "aboveBar",
                     "color":    "#43a047",
                     "shape":    "circle",
-                    "text":     f"T {tgt:.0f}",
+                    "text":     f"{'T2' if has_t1 else 'T'} {tgt:.0f}",
                     "size":     1,
                 })
+            # T1 partial exit — drawn on the candle where the R/2 lot actually filled
+            scaled_out   = bool(tr.get("scaled_out"))
+            partial_time = tr.get("partial_exit_time")
+            partial_px   = tr.get("partial_exit_price")
+            partial_pnl  = tr.get("partial_pnl") or 0
+            if (
+                scaled_out and show_trades
+                and pd.notna(partial_time) and pd.notna(partial_px)
+            ):
+                markers.append({
+                    "time":     _to_lightweight_unix(partial_time),
+                    "position": "aboveBar",
+                    "color":    "#fb8c00",
+                    "shape":    "arrowDown",
+                    "text":     f"T1 exit {partial_px:.0f} ({partial_pnl:+.0f})",
+                    "size":     1,
+                })
+            # Final exit — the remaining lot, on its own candle at the real leg price.
             if exit_ok and show_trades:
                 exit_reason = str(tr.get("exit_reason") or "")
-                is_force = exit_reason == "FORCE_EXIT"
-                label = "FE" if is_force else ("T" if pnl > 0 else "SL")
-                color = "#ff6f00" if is_force else ("#1565c0" if pnl > 0 else "#c62828")
+                # The remaining lot's PnL = total minus the partial already booked,
+                # so the T1 and final markers add up to the trade's total PnL.
+                final_pnl = pnl - (partial_pnl if scaled_out else 0)
+                final_px = tr.get("final_exit_price")
+                if pd.isna(final_px):
+                    final_px = tr["exit_price"]
+                if exit_reason == "FORCE_EXIT":
+                    label, color = "FE exit", "#ff6f00"
+                elif exit_reason == "STOP_LOSS":
+                    label, color = "SL exit", "#c62828"
+                elif exit_reason == "BREAKEVEN":
+                    label, color = "BE exit", "#fbc02d"
+                elif exit_reason == "TARGET":
+                    label = ("T2 exit" if has_t1 else "T exit")
+                    color = "#1565c0"
+                else:
+                    label, color = "Exit", ("#1565c0" if final_pnl > 0 else "#c62828")
                 markers.append({
                     "time":     _to_lightweight_unix(tr["exit_time"]),
                     "position": "aboveBar",
                     "color":    color,
                     "shape":    "arrowDown",
-                    "text":     f"{label} {tr['exit_price']:.0f} ({pnl:+.0f})",
+                    "text":     f"{label} {final_px:.0f} ({final_pnl:+.0f})",
                     "size":     1,
                 })
         markers.sort(key=lambda m: m["time"])

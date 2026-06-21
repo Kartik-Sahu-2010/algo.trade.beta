@@ -141,7 +141,7 @@ def _collect_common_values(
             on_change=persist_current_live_state,
         )
 
-    strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points = _strategy_controls()
+    strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points, dual_target = _strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         _session_execution_controls(asset_type, lot_size)
     )
@@ -161,6 +161,7 @@ def _collect_common_values(
         slow_ema=slow_ema,
         rr=rr,
         max_stop_loss_points=max_stop_loss_points,
+        dual_target=dual_target,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,
@@ -304,7 +305,18 @@ def _strategy_controls() -> tuple[str, int, int, float, float]:
                 "0 disables the cap."
             ),
         )
-    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points
+        dual_target = st.checkbox(
+            "Dual target (2 lots, scale out at R/2)",
+            key="live_dual_target",
+            on_change=persist_current_live_state,
+            help=(
+                "Take each entry with two lots sharing one stop: the first lot exits at "
+                "half the selected R:R (R/2) and the runner lot rides to the full target. "
+                "Live rests two target limits (T1 at R/2, T2 at full) and books the first "
+                "lot as a partial. The break-even add-on is backtest-only and not applied live."
+            ),
+        )
+    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points, dual_target
 
 
 def _ema_controls() -> tuple[int, int]:

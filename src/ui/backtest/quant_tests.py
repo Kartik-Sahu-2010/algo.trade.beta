@@ -243,7 +243,7 @@ def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None
     if verdict.metrics:
         _render_metric_grid(verdict.metrics)
     _render_variant_table(verdict)
-    _render_rolling_daily(outcome.daily)
+    _render_rolling_daily(outcome)
     if verdict.pooled_monte_carlo:
         _render_monte_carlo(verdict.pooled_monte_carlo, f"{key_prefix}_rolling", pooled=True)
     note = outcome.note or verdict.note
@@ -251,14 +251,35 @@ def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None
         st.caption(note)
 
 
-def _render_rolling_daily(daily) -> None:
+def _dual_target_label(is_dual: bool) -> str:
+    return "With Dual Target (2 lots: R/2 + R)" if is_dual else "Without Dual Target (single lot)"
+
+
+def _render_rolling_daily(outcome: RollingSweepResult) -> None:
+    daily = outcome.daily
     if daily is None or daily.empty:
         return
+    primary_label = _dual_target_label(outcome.primary_dual_target)
     st.html(
         '<div class="compact-section-title"><i class="fa-solid fa-calendar-days"></i>'
-        '<span>Per-Day Ledger (ATM follows the index)</span></div>'
+        f'<span>Per-Day Ledger (ATM follows the index) — {primary_label}</span></div>'
     )
     st.dataframe(daily, width="stretch", hide_index=True)
+
+    alt = outcome.daily_alt
+    if alt is None or alt.empty:
+        return
+    alt_label = _dual_target_label(outcome.alt_dual_target)
+    st.html(
+        '<div class="compact-section-title"><i class="fa-solid fa-calendar-days"></i>'
+        f'<span>Per-Day Ledger (ATM follows the index) — {alt_label}</span></div>'
+    )
+    st.caption(
+        "Same strikes, same days — recomputed for the opposite dual-target setting so you "
+        "can compare net PnL with vs without scale-out. Only the ledger above feeds the "
+        "confidence verdict and Monte Carlo."
+    )
+    st.dataframe(alt, width="stretch", hide_index=True)
 
 
 def _render_confidence_banner(verdict: DurabilityVerdict) -> None:

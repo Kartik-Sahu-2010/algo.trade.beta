@@ -57,6 +57,8 @@ def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
         order_checks_per_second=20,
         entry_order_timeout_seconds=0.02,
         exit_timeout_seconds=0.02,
+        target_placement_wait_seconds=0.05,  # keep the limit->market fallback fast in tests
+        place_gtt_stop_backup=True,  # pin ON independent of the shipping default (now False)
         max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
         software_exit_only=False,
@@ -218,6 +220,45 @@ class MarketExitStaysOpenClient(FakeLiveOrderClient):
 class ExistingPositionClient(FakeLiveOrderClient):
     def get_positions(self):
         return {"net": [{"exchange": "NFO", "tradingsymbol": "NIFTY26JUN25000CE", "quantity": 75}]}
+
+
+class TargetLimitRejectedClient(FakeLiveOrderClient):
+    """Every resting target SELL LIMIT is rejected by the broker, so the executor's
+    'limit -> wait -> market' fallback must square the position off at market."""
+
+    def place_order(self, request: OrderRequest):
+        snapshot = super().place_order(request)
+        if request.side == Side.SELL and request.order_type == "LIMIT":
+            return self.reject_order(snapshot.order_id, "Target limit rejected")
+        return snapshot
+
+
+class FirstTargetLimitRejectedClient(FakeLiveOrderClient):
+    """Only the first resting target SELL LIMIT (T1) is rejected; T2 is accepted.
+
+    Exercises the 'one leg failed → flatten everything and cancel the leg that DID
+    place' path so a half-protected dual-target position is never left running.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sell_limit_count = 0
+
+    def place_order(self, request: OrderRequest):
+        snapshot = super().place_order(request)
+        if request.side == Side.SELL and request.order_type == "LIMIT":
+            self._sell_limit_count += 1
+            if self._sell_limit_count == 1:
+                return self.reject_order(snapshot.order_id, "T1 limit rejected")
+        return snapshot
+
+
+class GttModifyRaisesClient(FakeLiveOrderClient):
+    """modify_gtt always raises, so reducing the GTT after a partial must fail-soft:
+    the partial still books and the runner keeps running."""
+
+    def modify_gtt(self, *args, **kwargs):
+        raise RuntimeError("Kite GTT modify failed")
 
 
 class EntryFillsDuringTimeoutCancelClient(FakeLiveOrderClient):
@@ -1265,3 +1306,253 @@ def test_entry_reprices_to_ceiling_and_fills_via_modify(tmp_path):
     assert order_client.modified_orders[0][1] == pytest.approx(157.25)  # breakout 155 + 2.25
     buy_orders = [r for r in order_client.requests if r.side == Side.BUY]
     assert len(buy_orders) == 1                                    # only one entry order placed
+
+
+# --------------------------------------------------------------------------- #
+# Dual-target (scale-out) live execution
+#
+# Reference signal: entry 155, stop 145 (risk 10), target 185, R/2 = 170.
+# Dual-target takes two lots (75 each → 150), rests T1 @ 170 and T2 @ 185, and
+# books the first lot as a partial. Breakeven is intentionally NOT applied live.
+# --------------------------------------------------------------------------- #
+def _dual_executor(tmp_path, now=None):
+    executor, tick_store, order_client, audit = _executor(tmp_path, now=now)
+    executor.strategy_config = _strategy_cfg(dual_target=True)
+    executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+    return executor, tick_store, order_client, audit
+
+
+def test_dual_target_entry_doubles_qty_and_rests_two_targets(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+    result = executor.execute_signal(_signal())
+
+    assert result.status == "OPEN"
+    assert result.trade is not None
+    assert result.trade.quantity == 150                         # two lots of 75
+    sells = [r for r in order_client.requests if r.side == Side.SELL]
+    assert [r.order_type for r in sells] == ["LIMIT", "LIMIT"]  # T1 and T2 rest simultaneously
+    assert sells[0].quantity == 75 and sells[0].price == pytest.approx(170.0)  # T1 at R/2
+    assert sells[1].quantity == 75 and sells[1].price == pytest.approx(185.0)  # T2 at full target
+    assert result.trade.metadata["target1_order_id"]
+    assert result.trade.metadata["target2_order_id"]
+    # The "final" target id points at T2 so the existing monitor treats T2 as the target.
+    assert result.trade.metadata["target_order_id"] == result.trade.metadata["target2_order_id"]
+    # GTT stop backup covers both lots at entry.
+    gtt = order_client.gtts[result.trade.metadata["gtt_stop_trigger_id"]]
+    assert gtt["orders"][0]["quantity"] == 150
+
+
+def test_dual_target_books_partial_and_reduces_gtt_to_one_lot(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    first_gtt = str(trade.metadata["gtt_stop_trigger_id"])
+    # The resting T1 limit fills at R/2; price tags 170 but not the full target.
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts()))
+
+    result = executor.monitor_trade_until_exit(trade, timeout_seconds=0.1)
+
+    # The runner lot is still open — the monitor timed out, it did not close the trade.
+    assert result.status == "TIMEOUT"
+    assert trade.is_open
+    assert trade.metadata["scale_out_done"] is True
+    assert trade.metadata["partial_exit_price"] == pytest.approx(170.0)
+    assert trade.metadata["partial_pnl"] == pytest.approx((170.0 - trade.entry_price) * 75)
+    assert executor._open_quantity(trade) == 75
+    # The two-lot GTT was modified in place (same trigger id, no delete/re-place) to one lot.
+    assert first_gtt in order_client.modified_gtt_ids
+    assert first_gtt not in order_client.deleted_gtt_ids
+    assert str(trade.metadata["gtt_stop_trigger_id"]) == first_gtt
+    gtt = order_client.gtts[first_gtt]
+    assert gtt["orders"][0]["quantity"] == 75
+    assert gtt["condition"]["trigger_values"] == [trade.stop_loss]  # stop level preserved, only qty changed
+
+
+def test_dual_target_gap_through_both_books_partial_then_closes_runner(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    entry_price = trade.entry_price
+    # A single tick gaps above the full target: both resting limits fill.
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+    order_client.complete_order(str(trade.metadata["target2_order_id"]), average_price=185.0)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=185.0, best_bid=185.0, timestamp=_ts()))
+
+    result = executor.monitor_trade_until_exit(trade, timeout_seconds=0.2)
+
+    assert result.status == "CLOSED"
+    assert result.reason == "TARGET"
+    assert trade.metadata["scale_out_done"] is True
+    expected_pnl = (170.0 - entry_price) * 75 + (185.0 - entry_price) * 75
+    assert trade.pnl == pytest.approx(expected_pnl)
+    assert trade.metadata["final_exit_price"] == pytest.approx(185.0)
+
+
+def test_dual_target_stop_before_partial_sells_both_lots(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    entry_price = trade.entry_price
+    t1_id = str(trade.metadata["target1_order_id"])
+    t2_id = str(trade.metadata["target2_order_id"])
+    # Price drops to the stop trigger before R/2 is ever tagged.
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=146.0, best_bid=146.0, timestamp=_ts()))
+
+    result = executor.monitor_trade_until_exit(trade, timeout_seconds=0.2)
+
+    assert result.status == "CLOSED"
+    assert result.reason == "STOP_LOSS"
+    assert trade.metadata.get("scale_out_done") is not True       # no partial was booked
+    # Both resting target legs were cancelled.
+    assert t1_id in order_client.cancelled_order_ids
+    assert t2_id in order_client.cancelled_order_ids
+    # The stop square-off covered both lots at the stop-limit price (144).
+    stop_sells = [r for r in order_client.requests if r.side == Side.SELL and r.tag and r.tag.endswith("EXT")]
+    assert stop_sells[-1].quantity == 150
+    assert trade.pnl == pytest.approx((144.0 - entry_price) * 150)
+
+
+def test_dual_target_stop_after_partial_sells_one_lot(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    entry_price = trade.entry_price
+    t2_id = str(trade.metadata["target2_order_id"])
+    # Book the first lot at R/2, then the runner gets stopped.
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+    booked = executor._book_live_partial(
+        trade, 12345, MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts())
+    )
+    assert booked and executor._open_quantity(trade) == 75
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=146.0, best_bid=146.0, timestamp=_ts()))
+
+    result = executor.monitor_trade_until_exit(trade, timeout_seconds=0.2)
+
+    assert result.status == "CLOSED"
+    assert result.reason == "STOP_LOSS"
+    assert t2_id in order_client.cancelled_order_ids
+    stop_sells = [r for r in order_client.requests if r.side == Side.SELL and r.tag and r.tag.endswith("EXT")]
+    assert stop_sells[-1].quantity == 75                          # only the runner lot
+    expected_pnl = (170.0 - entry_price) * 75 + (144.0 - entry_price) * 75
+    assert trade.pnl == pytest.approx(expected_pnl)
+
+
+def test_target_limit_rejected_flattens_single_position_at_market(tmp_path):
+    executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=TargetLimitRejectedClient())
+    executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=153.0, timestamp=_ts()))
+
+    result = executor.execute_signal(_signal())
+
+    # Target limit never materialised → position squared off at market and trade closed.
+    assert result.status == "CLOSED"
+    assert executor.active_trade is None
+    market_sells = [r for r in order_client.requests if r.side == Side.SELL and r.order_type == "MARKET"]
+    assert len(market_sells) == 1
+    assert market_sells[0].quantity == 75
+    assert result.trade is not None and not result.trade.is_open
+
+
+def test_dual_target_limit_rejected_flattens_both_lots_at_market(tmp_path):
+    executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=TargetLimitRejectedClient())
+    executor.strategy_config = _strategy_cfg(dual_target=True)
+    executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=153.0, timestamp=_ts()))
+
+    result = executor.execute_signal(_signal())
+
+    assert result.status == "CLOSED"
+    assert executor.active_trade is None
+    market_sells = [r for r in order_client.requests if r.side == Side.SELL and r.order_type == "MARKET"]
+    assert market_sells[-1].quantity == 150          # both lots flattened in one market sell
+
+
+def test_dual_target_t1_placement_fail_flattens_and_cancels_t2(tmp_path):
+    executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=FirstTargetLimitRejectedClient())
+    executor.strategy_config = _strategy_cfg(dual_target=True)
+    executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, best_bid=153.0, timestamp=_ts()))
+
+    result = executor.execute_signal(_signal())
+
+    # T1 rejected, T2 accepted → the whole position is flattened and T2 is cancelled.
+    assert result.status == "CLOSED"
+    assert executor.active_trade is None
+    t2_id = str(result.trade.metadata["target2_order_id"])
+    assert t2_id and t2_id in order_client.cancelled_order_ids
+    market_sells = [r for r in order_client.requests if r.side == Side.SELL and r.order_type == "MARKET"]
+    assert market_sells[-1].quantity == 150
+
+
+def test_gtt_modify_failure_is_graceful_partial_still_books(tmp_path):
+    executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=GttModifyRaisesClient())
+    executor.strategy_config = _strategy_cfg(dual_target=True)
+    executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    original_gtt = str(trade.metadata["gtt_stop_trigger_id"])
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+
+    booked = executor._book_live_partial(
+        trade, 12345, MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts())
+    )
+
+    # Partial still booked; runner still open; the failed GTT modify is audited, not fatal.
+    assert booked is True
+    assert trade.metadata["scale_out_done"] is True
+    assert trade.is_open
+    assert str(trade.metadata["gtt_stop_trigger_id"]) == original_gtt  # unchanged after failed modify
+    assert any("reduce-modify" in row["reason"] for row in _failure_rows(tmp_path))
+
+
+def test_dual_target_stop_market_after_partial_sells_one_lot_at_market(tmp_path):
+    executor, tick_store, order_client, _audit = _executor(tmp_path)
+    executor.strategy_config = _strategy_cfg(dual_target=True)
+    # stop_limit_retries_before_market=0 → the software stop fires a MARKET sell (user's "stop = market").
+    executor.live_config = _live_cfg(tmp_path, software_exit_only=True, stop_limit_retries_before_market=0)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+    executor._book_live_partial(
+        trade, 12345, MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts())
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=146.0, best_bid=146.0, timestamp=_ts()))
+
+    result = executor.monitor_trade_until_exit(trade, timeout_seconds=0.2)
+
+    assert result.status == "CLOSED"
+    assert result.reason == "STOP_LOSS"
+    stop_sells = [r for r in order_client.requests if r.side == Side.SELL and r.order_type == "MARKET"]
+    assert stop_sells[-1].quantity == 75            # one lot, at market (not a stop-limit)
+
+
+def test_dual_target_force_exit_after_partial_squares_one_lot(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path, now=_ts("15:15"))
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts("15:15")))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    entry_price = trade.entry_price
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+    executor._book_live_partial(
+        trade, 12345, MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts("15:15"))
+    )
+    # Past the 15:10 cutoff → the runner lot is force-squared at market (best_bid 160).
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=160.0, best_bid=160.0, timestamp=_ts("15:15")))
+
+    result = executor.monitor_trade_until_exit(trade, timeout_seconds=0.2)
+
+    assert result.status == "CLOSED"
+    assert result.reason == "FORCE_EXIT"
+    force_sells = [r for r in order_client.requests if r.side == Side.SELL and r.order_type == "MARKET"]
+    assert force_sells[-1].quantity == 75                         # only the runner lot
+    expected_pnl = (170.0 - entry_price) * 75 + (160.0 - entry_price) * 75
+    assert trade.pnl == pytest.approx(expected_pnl)

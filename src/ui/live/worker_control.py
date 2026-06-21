@@ -62,6 +62,7 @@ def worker_config_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
             "max_daily_loss": common.max_daily_loss,
             "max_capital": common.max_capital,
             "fill_policy": common.fill_policy,
+            "dual_target": getattr(common, "dual_target", False),
             "data_source": common.data_source,
             "csv_path": common.csv_path,
         },

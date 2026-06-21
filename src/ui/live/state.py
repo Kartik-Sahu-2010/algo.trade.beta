@@ -82,6 +82,7 @@ def init_live_form_defaults() -> None:
     set_default("live_slow_ema", saved.get("slow_ema"), 50, int)
     set_default("live_rr", saved.get("rr"), 4.0, float)
     set_default("live_max_stop_loss_points", saved.get("max_stop_loss_points"), 0.0, float)
+    set_default("live_dual_target", saved.get("dual_target"), False, bool)
     set_default("live_from_date", saved.get("from_date"), date.today() - timedelta(days=6), lambda value: _date_from_saved(value, date.today() - timedelta(days=6)))
     set_default("live_to_date", saved.get("to_date"), date.today(), lambda value: _date_from_saved(value, date.today()))
     set_default("live_wait_min", saved.get("wait_min"), 50, int)
@@ -105,7 +106,7 @@ def init_live_form_defaults() -> None:
     set_default("live_exit_timeout_seconds", saved.get("exit_timeout_seconds"), cfg.exit_timeout_seconds, float)
     set_default("live_exit_retry_delay_seconds", saved.get("exit_retry_delay_seconds"), cfg.exit_retry_delay_seconds, float)
     set_default("live_stop_limit_retries_before_market", saved.get("stop_limit_retries_before_market"), cfg.stop_limit_retries_before_market, int)
-    set_default("live_stop_loss_market_exit", saved.get("stop_loss_market_exit"), False, bool)
+    set_default("live_stop_loss_market_exit", saved.get("stop_loss_market_exit"), True, bool)
     set_default("live_tick_buffer_points", saved.get("tick_buffer_points"), cfg.tick_buffer_points, float)
     set_default("live_software_stop_buffer_points", saved.get("software_stop_buffer_points"), cfg.software_stop_buffer_points, _software_stop_buffer)
     set_default("live_max_tick_age_seconds", saved.get("max_tick_age_seconds"), cfg.max_tick_age_seconds, float)
@@ -160,6 +161,7 @@ def live_state_values() -> dict[str, object]:
         "slow_ema": int(st.session_state.get("live_slow_ema", 50) or 50),
         "rr": float(st.session_state.get("live_rr", 4.0) or 4.0),
         "max_stop_loss_points": float(st.session_state.get("live_max_stop_loss_points", 0.0) or 0.0),
+        "dual_target": bool(st.session_state.get("live_dual_target", False)),
         "from_date": str(st.session_state.get("live_from_date", date.today() - timedelta(days=6))),
         "to_date": str(st.session_state.get("live_to_date", date.today())),
         "wait_min": int(st.session_state.get("live_wait_min", 50) or 50),
@@ -185,13 +187,13 @@ def live_state_values() -> dict[str, object]:
         "exit_timeout_seconds": float(st.session_state.get("live_exit_timeout_seconds", 2.0) or 2.0),
         "exit_retry_delay_seconds": float(st.session_state.get("live_exit_retry_delay_seconds", 0.25) or 0.25),
         "stop_limit_retries_before_market": int(st.session_state.get("live_stop_limit_retries_before_market", 2) or 2),
-        "stop_loss_market_exit": bool(st.session_state.get("live_stop_loss_market_exit", False)),
+        "stop_loss_market_exit": bool(st.session_state.get("live_stop_loss_market_exit", True)),
         "tick_buffer_points": float(st.session_state.get("live_tick_buffer_points", 0.0) or 0.0),
         "software_stop_buffer_points": software_stop_buffer,
         "max_tick_age_seconds": float(st.session_state.get("live_max_tick_age_seconds", 2.0) or 2.0),
         "audit_log_dir": str(st.session_state.get("live_audit_log_dir", "logs/live") or "logs/live"),
         "software_exit_only": bool(st.session_state.get("live_software_exit_only", True)),
-        "place_gtt_stop_backup": bool(st.session_state.get("live_place_gtt_stop_backup", True)),
+        "place_gtt_stop_backup": bool(st.session_state.get("live_place_gtt_stop_backup", False)),
         "place_target_order": bool(st.session_state.get("live_place_target_order", True)),
         "place_protective_stop": bool(st.session_state.get("live_place_protective_stop", True)),
         "use_stop_market": bool(st.session_state.get("live_use_stop_market", True)),

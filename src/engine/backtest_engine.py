@@ -10,6 +10,7 @@ Execution model (matches Pine Script process_orders_on_close=true):
 from __future__ import annotations
 
 from src.core.logger import get_logger
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -131,7 +132,8 @@ class BacktestEngine:
                     self.risk.validate_signal(
                         signal, trade_date, len(self.broker.get_open_trades())
                     )
-                    trade = self.broker.place_order(signal, self.cfg.quantity)
+                    entry_signal, entry_qty = self._entry_with_scale_out(signal)
+                    trade = self.broker.place_order(entry_signal, entry_qty)
                     if trade:
                         trade.exit_time = ts  # initialise for same-candle safety
                 except RiskViolationError as exc:
@@ -143,6 +145,35 @@ class BacktestEngine:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _entry_with_scale_out(self, signal) -> tuple:
+        """
+        Resolve the entry signal and quantity, applying dual-target scale-out.
+
+        Dual target (backtest only) is ONE trade taken with two lots sharing a single
+        stop: when price reaches half the selected risk:reward (R/2 — the midpoint
+        between entry and the full target) one lot is booked as a partial exit, and the
+        remaining lot rides to the full target. This stays a single Trade, so it does
+        not increase the trade count; the broker handles the partial fill. Without dual
+        target a single-lot entry on the original signal is returned.
+        """
+        if not self.cfg.dual_target:
+            return signal, self.cfg.quantity
+
+        lot = self.cfg.quantity
+        half_target = (signal.entry_price + signal.target) / 2.0
+        scaled_signal = replace(
+            signal,
+            metadata={
+                **signal.metadata,
+                "scale_out_target": half_target,
+                "scale_out_qty": lot,
+                "scale_out_done": False,
+                "breakeven_on_partial": bool(self.cfg.dual_target_breakeven),
+                "breakeven_buffer": float(self.cfg.breakeven_buffer_points),
+            },
+        )
+        return scaled_signal, lot * 2
 
     def _prepare_dataframe(self, raw: pd.DataFrame) -> pd.DataFrame:
         df = raw.copy()
@@ -240,6 +271,14 @@ class BacktestEngine:
                     "risk": t.risk,
                     "r_multiple": t.r_multiple,
                     "exit_policy": t.metadata.get("exit_policy"),
+                    "first_target": t.metadata.get("scale_out_target"),
+                    "scaled_out": bool(t.metadata.get("scale_out_done", False)),
+                    "partial_exit_price": t.metadata.get("partial_exit_price"),
+                    "partial_exit_time": t.metadata.get("partial_exit_time"),
+                    "partial_pnl": t.metadata.get("partial_pnl"),
+                    "final_exit_price": t.metadata.get("final_exit_price"),
+                    "breakeven_applied": bool(t.metadata.get("breakeven_applied", False)),
+                    "breakeven_stop": t.metadata.get("breakeven_stop"),
                     "stop_loss_is_risk_reference": t.metadata.get("stop_loss_is_risk_reference", False),
                 }
             )

@@ -22,6 +22,7 @@ class SignalType(str, Enum):
 
 class ExitReason(str, Enum):
     STOP_LOSS = "STOP_LOSS"
+    BREAKEVEN = "BREAKEVEN"
     TARGET = "TARGET"
     FORCE_EXIT = "FORCE_EXIT"
     EOD_EXIT = "EOD_EXIT"

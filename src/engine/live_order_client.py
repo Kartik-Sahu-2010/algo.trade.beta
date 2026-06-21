@@ -4,6 +4,7 @@ The engine depends on this protocol instead of importing KiteConnect directly.
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping, Optional, Protocol
 
 from src.core.enums import TradingMode
@@ -45,6 +46,18 @@ class LiveOrderClient(Protocol):
         orders: list[Mapping[str, Any]],
     ) -> str:
         """Place a GTT trigger and return its trigger id."""
+
+    def modify_gtt(
+        self,
+        trigger_id: str,
+        trigger_type: str,
+        symbol: str,
+        exchange: str,
+        trigger_values: list[float],
+        last_price: float,
+        orders: list[Mapping[str, Any]],
+    ) -> str:
+        """Modify an existing GTT trigger in place and return its trigger id."""
 
     def delete_gtt(self, trigger_id: str) -> Any:
         """Delete an active GTT trigger."""
@@ -120,6 +133,7 @@ class KiteOrderClient:
             )
 
         params = self._build_place_order_params(request)
+        logger.info("[KITE ORDER] payload={}", json.dumps(params, default=str, sort_keys=True))
         try:
             raw_order_id = self._kite.place_order(**params)
         except Exception as exc:
@@ -199,13 +213,16 @@ class KiteOrderClient:
     ) -> str:
         self._assert_order_allowed()
         logger.info(
-            "[KITE GTT] place type={} {}:{} triggers={} last_price={} orders={}",
-            trigger_type,
-            exchange,
-            symbol,
-            trigger_values,
-            last_price,
-            orders,
+            "[KITE GTT] place payload={}",
+            json.dumps(
+                {
+                    "trigger_type": trigger_type,
+                    "condition": {"exchange": exchange, "tradingsymbol": symbol, "trigger_values": list(trigger_values), "last_price": last_price},
+                    "orders": [dict(order) for order in orders],
+                },
+                default=str,
+                sort_keys=True,
+            ),
         )
         if self.dry_run:
             return f"DRYRUN-GTT-{symbol}"
@@ -224,6 +241,49 @@ class KiteOrderClient:
         trigger_id = self._extract_trigger_id(raw_response)
         logger.info("[KITE GTT] placed trigger_id={}", trigger_id)
         return trigger_id
+
+    def modify_gtt(
+        self,
+        trigger_id: str,
+        trigger_type: str,
+        symbol: str,
+        exchange: str,
+        trigger_values: list[float],
+        last_price: float,
+        orders: list[Mapping[str, Any]],
+    ) -> str:
+        self._assert_order_allowed()
+        logger.info(
+            "[KITE GTT] modify trigger_id={} payload={}",
+            trigger_id,
+            json.dumps(
+                {
+                    "trigger_type": trigger_type,
+                    "condition": {"exchange": exchange, "tradingsymbol": symbol, "trigger_values": list(trigger_values), "last_price": last_price},
+                    "orders": [dict(order) for order in orders],
+                },
+                default=str,
+                sort_keys=True,
+            ),
+        )
+        if self.dry_run:
+            return str(trigger_id)
+        try:
+            raw_response = self._kite.modify_gtt(
+                trigger_id=trigger_id,
+                trigger_type=trigger_type,
+                tradingsymbol=symbol,
+                exchange=exchange,
+                trigger_values=trigger_values,
+                last_price=last_price,
+                orders=orders,
+            )
+        except Exception as exc:
+            logger.error("[KITE GTT] modify failed trigger_id={}: {}", trigger_id, exc)
+            raise BrokerError(f"Kite GTT modify failed: {exc}") from exc
+        modified_id = self._extract_trigger_id(raw_response) or str(trigger_id)
+        logger.info("[KITE GTT] modified trigger_id={}", modified_id)
+        return modified_id
 
     def delete_gtt(self, trigger_id: str) -> Any:
         self._assert_order_allowed()

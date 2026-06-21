@@ -48,6 +48,11 @@ class RollingSweepResult:
     days_traded: int
     strikes_per_day: int
     note: str = ""
+    # The same per-day ledger recomputed for the opposite dual-target setting, so the
+    # tab can show "with dual target" vs "without dual target" side by side.
+    daily_alt: pd.DataFrame | None = None
+    primary_dual_target: bool = False
+    alt_dual_target: bool = False
 
 
 def can_run_rolling_sweep(values: BacktestFormValues) -> bool:
@@ -61,7 +66,8 @@ def rolling_signature(values: BacktestFormValues, offset_count: int) -> tuple:
         values.fast_ema, values.slow_ema, values.rr, values.wait_min,
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
-        values.fill_policy, values.strategy_key,
+        values.fill_policy, values.strategy_key, bool(values.dual_target),
+        bool(values.dual_target_breakeven), float(values.breakeven_buffer_points),
     )
 
 
@@ -166,9 +172,49 @@ def run_rolling_atm_sweep(values: BacktestFormValues, offset_count: int) -> Roll
         return None
 
     cfg = _sweep_config(values, offset_count)
-    series_pnls = _fetch_series_pnls(provider, cfg, values.opt_underlying, sorted(needed_strikes))
+    # Run every strike both ways so the tab can compare with/without dual-target.
+    series_by_mode = _fetch_series_pnls(provider, cfg, values.opt_underlying, sorted(needed_strikes))
+    primary_dual = bool(cfg.dual_target)
+    alt_dual = not primary_dual
 
-    # Pool PnLs into relative-moneyness buckets and build the per-day ledger.
+    # Primary ledger reflects the current dual-target setting; it also feeds the verdict.
+    daily_rows, buckets, days_traded = _build_daily_ledger(
+        day_plans, series_by_mode[primary_dual], offset_count
+    )
+    # Alternate ledger is the opposite setting, shown as a second comparison table.
+    alt_rows, _, _ = _build_daily_ledger(day_plans, series_by_mode[alt_dual], offset_count)
+
+    variants_input = _bucket_variants(buckets, offset_count)
+    if not variants_input:
+        return RollingSweepResult(
+            verdict=aggregate_durability([]),
+            daily=_daily_with_totals(daily_rows),
+            daily_alt=_daily_with_totals(alt_rows),
+            primary_dual_target=primary_dual,
+            alt_dual_target=alt_dual,
+            days_traded=0,
+            strikes_per_day=2 * offset_count + 1,
+            note="No trades were produced on any planned strike across the period.",
+        )
+
+    verdict = aggregate_durability(variants_input)
+    return RollingSweepResult(
+        verdict=verdict,
+        daily=_daily_with_totals(daily_rows),
+        daily_alt=_daily_with_totals(alt_rows),
+        primary_dual_target=primary_dual,
+        alt_dual_target=alt_dual,
+        days_traded=days_traded,
+        strikes_per_day=2 * offset_count + 1,
+    )
+
+
+def _build_daily_ledger(day_plans: dict, series_pnls: dict, offset_count: int):
+    """Pool one mode's per-(strike,date) PnLs into the per-day ledger rows + buckets.
+
+    Returns ``(daily_rows, buckets, days_traded)`` where ``buckets`` keys are
+    ``(offset, opt_type)`` for the durability verdict.
+    """
     buckets: dict[tuple[int, str], list[float]] = {}
     daily_rows: list[dict] = []
     days_traded = 0
@@ -204,24 +250,7 @@ def run_rolling_atm_sweep(values: BacktestFormValues, offset_count: int) -> Roll
             "Costs (₹)": round(day_cost, 2),
             "Net PnL (₹)": round(day_gross - day_cost, 2),
         })
-
-    variants_input = _bucket_variants(buckets, offset_count)
-    if not variants_input:
-        return RollingSweepResult(
-            verdict=aggregate_durability([]),
-            daily=_daily_with_totals(daily_rows),
-            days_traded=0,
-            strikes_per_day=2 * offset_count + 1,
-            note="No trades were produced on any planned strike across the period.",
-        )
-
-    verdict = aggregate_durability(variants_input)
-    return RollingSweepResult(
-        verdict=verdict,
-        daily=_daily_with_totals(daily_rows),
-        days_traded=days_traded,
-        strikes_per_day=2 * offset_count + 1,
-    )
+    return daily_rows, buckets, days_traded
 
 
 def _daily_with_totals(daily_rows: list[dict]) -> pd.DataFrame:
@@ -253,8 +282,12 @@ def _daily_with_totals(daily_rows: list[dict]) -> pd.DataFrame:
 
 
 def _fetch_series_pnls(provider, cfg: SweepConfig, underlying: str, strikes: list[int]) -> dict:
-    """Run the engine once per (strike, type) over the full range; return {(strike,type): {date: pnls}}."""
-    out: dict[tuple[int, str], dict] = {}
+    """Run the engine per (strike, type) for BOTH dual-target settings over the full range.
+
+    Returns ``{dual_target_bool: {(strike, type): {date: {pnls, cost}}}}``. Candle data
+    is fetched once and cached, so the second engine pass only re-runs the backtest.
+    """
+    out: dict[bool, dict[tuple[int, str], dict]] = {False: {}, True: {}}
     total = len(strikes) * 2
     done = 0
     progress = st.progress(0.0, text="Starting rolling ATM sweep...")
@@ -265,14 +298,17 @@ def _fetch_series_pnls(provider, cfg: SweepConfig, underlying: str, strikes: lis
             token = resolve_nfo_token(underlying, cfg.expiry, float(strike), opt_type)
             if token is None:
                 continue
-            try:
-                trades = _run_series_trades(provider, cfg, float(strike), opt_type, underlying)
-            except Exception as exc:  # one bad strike must not abort the whole sweep
-                logger.warning("Rolling series {} {} failed: {}", strike, opt_type, exc)
-                continue
-            if trades is None:
-                continue
-            out[(int(strike), opt_type)] = _series_pnls_by_date(trades)
+            for dual in (False, True):
+                try:
+                    trades = _run_series_trades(
+                        provider, cfg, float(strike), opt_type, underlying, dual_target=dual
+                    )
+                except Exception as exc:  # one bad strike must not abort the whole sweep
+                    logger.warning("Rolling series {} {} (dual={}) failed: {}", strike, opt_type, dual, exc)
+                    continue
+                if trades is None:
+                    continue
+                out[dual][(int(strike), opt_type)] = _series_pnls_by_date(trades)
     progress.empty()
     return out
 

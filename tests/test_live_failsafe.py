@@ -82,6 +82,7 @@ def _live_cfg(tmp_path: Path, **kwargs) -> LiveExecutionConfig:
         entry_order_timeout_seconds=0.02,
         exit_timeout_seconds=0.02,
         exit_retry_delay_seconds=0.05,
+        target_placement_wait_seconds=0.05,  # keep the limit->market fallback fast in tests
         max_tick_age_seconds=10**9,
         audit_log_dir=str(tmp_path),
         software_exit_only=False,
@@ -487,12 +488,19 @@ def test_stop_placement_failure_keeps_trade_open(tmp_path):
     assert "exit orders failed" in result.reason
 
 
-def test_target_placement_failure_keeps_trade_open(tmp_path):
-    executor, tick_store, _oc, _ = _executor(tmp_path, order_client=FailingTargetOrderClient())
-    tick_store.update(_tick(154.0, ask=154.0))
+def test_target_placement_failure_flattens_at_market(tmp_path):
+    # New policy: if the target LIMIT cannot be placed within the wait window, the lot
+    # is squared off at MARKET and the trade is closed (rather than left running on the
+    # tick monitor with no resting take-profit).
+    executor, tick_store, order_client, _ = _executor(tmp_path, order_client=FailingTargetOrderClient())
+    tick_store.update(_tick(154.0, ask=154.0, bid=153.0))
     result = executor.execute_signal(_signal())
-    assert result.status == "OPEN"
-    assert result.target_order is None
+    assert result.status == "CLOSED"
+    assert executor.active_trade is None
+    market_sells = [r for r in order_client.requests if r.side == Side.SELL and r.order_type == "MARKET"]
+    assert len(market_sells) == 1
+    assert result.trade is not None
+    assert market_sells[0].quantity == result.trade.quantity
 
 
 def test_disabled_protection_orders_are_not_sent(tmp_path):
