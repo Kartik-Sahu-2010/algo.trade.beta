@@ -45,6 +45,10 @@ def _make_cfg(**kwargs) -> StrategyConfig:
         mode=TradingMode.BACKTEST,
         quantity=1,
         instrument_token=0,
+        # These mechanics tests use single-clean-candle setups and predate the
+        # consecutive-clean-candle pullback gate; keep them on the permissive
+        # threshold. The gate itself is covered by test_pullback_clean_candle_gate.py.
+        min_clean_candles_before_pullback=1,
     )
     defaults.update(kwargs)
     return StrategyConfig(**defaults)

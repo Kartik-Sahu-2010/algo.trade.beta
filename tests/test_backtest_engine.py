@@ -46,6 +46,10 @@ def _cfg(**kwargs) -> StrategyConfig:
         max_trades_per_day=5,
         max_daily_loss=999999,
         max_capital_per_trade=9999999,
+        # These engine tests use single-clean-candle setups and predate the
+        # consecutive-clean-candle pullback gate; keep them on the permissive
+        # threshold. The gate itself is covered by test_pullback_clean_candle_gate.py.
+        min_clean_candles_before_pullback=1,
     )
     defaults.update(kwargs)
     return StrategyConfig(**defaults)

@@ -28,6 +28,7 @@ from src.ui.pages import (
     live_sim,
     logs_diagnostics,
     ml_lab,
+    rnd_tick_lab,
     strategy_config,
     test_order,
     trade_journal,
@@ -640,6 +641,7 @@ _NAV = [
     ("livesim", "Live Sim", "fa-stopwatch-20", live_sim),
     ("kite", "Kite", "fa-key", kite_auth),
     ("logs", "Logs", "fa-file-lines", logs_diagnostics),
+    ("rndlab", "R&D Lab", "fa-flask", rnd_tick_lab),
 ]
 _DEFAULT_PAGE = "backtest"
 

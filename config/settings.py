@@ -57,6 +57,17 @@ class StrategyConfig(BaseSettings):
             "realised reward:risk improves rather than the target shrinking."
         ),
     )
+    min_clean_candles_before_pullback: int = Field(
+        default=2,
+        ge=1,
+        le=50,
+        description=(
+            "Minimum number of consecutive candles fully above the fast EMA "
+            "(low > fast EMA) required before a dip is accepted as a valid pullback. "
+            "The count resets when a candle is not fully above the fast EMA, the trend "
+            "turns invalid, or a new trading day begins. Default 2."
+        ),
+    )
 
     # --- Date/session ---
     use_date_filter: bool = True
