@@ -148,8 +148,11 @@ def _collect_common_values(
         rr,
         max_stop_loss_points,
         dual_target,
+        dual_target_t1_r,
         dual_target_breakeven,
         breakeven_buffer_r,
+        time_breakeven_enabled,
+        time_breakeven_minutes,
     ) = _strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         _session_execution_controls(asset_type, lot_size)
@@ -171,8 +174,11 @@ def _collect_common_values(
         rr=rr,
         max_stop_loss_points=max_stop_loss_points,
         dual_target=dual_target,
+        dual_target_t1_r=dual_target_t1_r,
         dual_target_breakeven=dual_target_breakeven,
         breakeven_buffer_r=breakeven_buffer_r,
+        time_breakeven_enabled=time_breakeven_enabled,
+        time_breakeven_minutes=time_breakeven_minutes,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,
@@ -317,15 +323,30 @@ def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float
             ),
         )
         dual_target = st.checkbox(
-            "Dual target (2 lots, scale out at R/2)",
+            "Dual target (2 lots, scale out at T1)",
             key="live_dual_target",
             on_change=persist_current_live_state,
             help=(
                 "Take each entry with two lots sharing one stop: the first lot exits at "
-                "half the selected R:R (R/2) and the runner lot rides to the full target. "
-                "Live rests two target limits (T1 at R/2, T2 at full) and books the first "
-                "lot as a partial."
+                "the first-target R multiple (T1, default R/2) and the runner lot rides to "
+                "the full target. Live rests two target limits (T1, T2 at full) and books "
+                "the first lot as a partial."
             ),
+        )
+        _live_t1_max_r = float(rr)
+        _live_t1_cur = float(st.session_state.get("live_dual_target_t1_r", round(rr / 2.0, 1)) or round(rr / 2.0, 1))
+        if _live_t1_cur > _live_t1_max_r:
+            st.session_state["live_dual_target_t1_r"] = _live_t1_max_r
+        dual_target_t1_r = st.slider(
+            "First target (T1) — R multiple",
+            min_value=0.5,
+            max_value=_live_t1_max_r,
+            step=0.5,
+            key="live_dual_target_t1_r",
+            format="%.1f R",
+            on_change=persist_current_live_state,
+            disabled=not dual_target,
+            help="Where the first lot (T1) books, as an R multiple. Default RR/2.",
         )
         dual_target_breakeven = st.checkbox(
             "Dual target break-even",
@@ -349,13 +370,42 @@ def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float
             key="live_breakeven_buffer_r",
             format="%.1f R",
             on_change=persist_current_live_state,
-            disabled=not (dual_target and dual_target_breakeven),
+            disabled=not ((dual_target and dual_target_breakeven) or time_breakeven_enabled_preview()),
             help=(
-                "R multiple added above entry when the runner stop moves to break-even. "
-                "The live executor converts this using the actual filled entry and stop risk."
+                "R multiple added above entry when the stop moves to break-even (shared by "
+                "dual-target break-even and the time-based re-bracket). The live executor "
+                "converts this using the actual filled entry and stop risk."
             ),
         )
-    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points, dual_target, dual_target_breakeven, breakeven_buffer_r
+        time_breakeven_enabled = st.checkbox(
+            "Time-based re-bracket",
+            key="live_time_breakeven_enabled",
+            on_change=persist_current_live_state,
+            help=(
+                "Once a trade has been live for the minutes below without booking T1, "
+                "re-bracket it: target drops to entry + buffer and stop rises to entry. "
+                "Live modifies the resting target limit and moves the software/GTT stop."
+            ),
+        )
+        time_breakeven_minutes = st.number_input(
+            "Re-bracket after (minutes)",
+            min_value=1.0,
+            max_value=375.0,
+            step=1.0,
+            key="live_time_breakeven_minutes",
+            on_change=persist_current_live_state,
+            disabled=not time_breakeven_enabled,
+            help="Minutes since entry after which the trade is re-bracketed (target->entry+buffer, stop->entry).",
+        )
+    return (
+        strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points,
+        dual_target, dual_target_t1_r, dual_target_breakeven, breakeven_buffer_r,
+        time_breakeven_enabled, time_breakeven_minutes,
+    )
+
+
+def time_breakeven_enabled_preview() -> bool:
+    return bool(st.session_state.get("live_time_breakeven_enabled", False))
 
 
 def _ema_controls() -> tuple[int, int]:

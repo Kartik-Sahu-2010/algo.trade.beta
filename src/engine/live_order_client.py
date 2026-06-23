@@ -24,8 +24,10 @@ class LiveOrderClient(Protocol):
     def cancel_order(self, order_id: str, variety: str = "regular") -> OrderSnapshot:
         """Cancel an open order."""
 
-    def modify_order(self, order_id: str, *, price: float, variety: str = "regular") -> OrderSnapshot:
-        """Modify the limit price of an open order, returning the updated snapshot."""
+    def modify_order(
+        self, order_id: str, *, price: float, quantity: Optional[int] = None, variety: str = "regular"
+    ) -> OrderSnapshot:
+        """Modify the limit price (and optionally quantity) of an open order, returning the updated snapshot."""
 
     def get_order(self, order_id: str) -> Optional[OrderSnapshot]:
         """Return the latest known order state."""
@@ -166,13 +168,18 @@ class KiteOrderClient:
             raise BrokerError(f"Kite cancel failed: {exc}") from exc
         return OrderSnapshot(order_id=order_id, status="CANCELLED")
 
-    def modify_order(self, order_id: str, *, price: float, variety: str = "regular") -> OrderSnapshot:
+    def modify_order(
+        self, order_id: str, *, price: float, quantity: Optional[int] = None, variety: str = "regular"
+    ) -> OrderSnapshot:
         self._assert_order_allowed()
-        logger.info("[KITE ORDER] modify order_id={} -> price={}", order_id, price)
+        logger.info("[KITE ORDER] modify order_id={} -> price={} qty={}", order_id, price, quantity)
         if self.dry_run:
             return OrderSnapshot(order_id=order_id, status="OPEN", price=float(price), status_message="dry_run modify")
+        kwargs: dict[str, Any] = {"variety": variety, "order_id": order_id, "price": float(price)}
+        if quantity is not None:
+            kwargs["quantity"] = int(quantity)
         try:
-            self._kite.modify_order(variety=variety, order_id=order_id, price=float(price))
+            self._kite.modify_order(**kwargs)
         except Exception as exc:
             logger.error("[KITE ORDER] modify failed order_id={}: {}", order_id, exc)
             raise BrokerError(f"Kite modify failed: {exc}") from exc

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from time import monotonic, sleep
@@ -434,13 +434,33 @@ class LiveSignalExecutor:
         token = instrument_token if instrument_token is not None else self.strategy_config.instrument_token
         deadline = None if timeout_seconds is None else monotonic() + timeout_seconds
         force_exit_dt = self._force_exit_datetime(trade)
+        rebracket_dt = self._time_rebracket_datetime(trade)
         total_checks = 0
 
         while trade.is_open:
             if force_exit_dt is not None and self._now() >= force_exit_dt:
                 return self._force_exit_trade(trade, token, total_checks)
 
-            wait_timeout = self._next_monitor_timeout(deadline, force_exit_dt)
+            # Time-based re-bracket: once past the threshold without booking T1, drop the
+            # target to entry+buffer and raise the stop to entry, then keep monitoring.
+            if (
+                rebracket_dt is not None
+                and self._now() >= rebracket_dt
+                and not trade.metadata.get("time_rebracket_applied")
+                and not trade.metadata.get("scale_out_done", False)
+            ):
+                self._apply_time_rebracket(trade, token, self.tick_store.get(token))
+                rebracket_dt = None
+                if not trade.is_open:
+                    return LiveExecutionResult(
+                        status="CLOSED",
+                        reason=(trade.exit_reason.value if trade.exit_reason else ExitReason.BREAKEVEN.value),
+                        trade_id=trade.trade_id,
+                        trade=trade,
+                        checks=total_checks,
+                    )
+
+            wait_timeout = self._next_monitor_timeout(deadline, force_exit_dt, rebracket_dt)
             if wait_timeout <= 0:
                 if force_exit_dt is not None and self._now() >= force_exit_dt:
                     return self._force_exit_trade(trade, token, total_checks)
@@ -571,6 +591,210 @@ class LiveSignalExecutor:
                 self.strategy_config.force_exit_minute,
             )
         )
+
+    # ------------------------------------------------------------------
+    # Time-based re-bracket (parity with backtest)
+    # ------------------------------------------------------------------
+
+    def _time_rebracket_datetime(self, trade: Trade) -> Optional[datetime]:
+        """When the time-based re-bracket fires: entry_time + time_breakeven_minutes.
+
+        Returns None when the feature is off or the trade has no entry time.
+        """
+        if not bool(getattr(self.strategy_config, "time_breakeven_enabled", False)):
+            return None
+        entry_time = trade.entry_time
+        if entry_time is None:
+            return None
+        minutes = float(getattr(self.strategy_config, "time_breakeven_minutes", 15.0) or 15.0)
+        return to_ist(entry_time) + timedelta(minutes=minutes)
+
+    def _time_rebracket_buffer_points(self, risk: float) -> float:
+        """Buffer (points) added above entry for the reduced target — mirrors the
+        backtest: breakeven_buffer_r capped at the T1 R multiple, times the risk."""
+        buffer_r = float(getattr(self.strategy_config, "breakeven_buffer_r", 0.0) or 0.0)
+        if buffer_r <= 0 or risk <= 0:
+            return 0.0
+        return min(buffer_r, self._t1_r_multiple()) * risk
+
+    def _apply_time_rebracket(self, trade: Trade, token: int, tick: Optional[MarketTick]) -> None:
+        """Re-bracket an open trade that has not booked T1 within the time threshold.
+
+        Mirrors the backtest: the target drops to entry + buffer and the stop rises to
+        entry. The resting target limit(s) are moved in place (modify one leg to the
+        reduced target for the full open quantity and cancel the other, rather than
+        cancelling both and re-placing), the software/GTT stop moves to entry, and the
+        dual-target scale-out is dropped (T1 abandoned). The tick monitor then takes
+        whichever level price reaches first.
+        """
+        if trade.metadata.get("time_rebracket_applied") or trade.metadata.get("scale_out_done"):
+            return
+
+        original_stop = float(trade.metadata.get("original_stop_loss") or trade.stop_loss)
+        risk = abs(float(trade.entry_price) - original_stop)
+        buffer_points = self._time_rebracket_buffer_points(risk)
+        if trade.side == Side.BUY:
+            new_target = round_to_tick(trade.entry_price + buffer_points, self.tick_size, "nearest")
+        else:
+            new_target = round_to_tick(trade.entry_price - buffer_points, self.tick_size, "nearest")
+        new_stop = round_to_tick(trade.entry_price, self.tick_size, "nearest")
+        open_qty = self._open_quantity(trade)
+
+        # Re-bracket the resting target order(s). If a T1 fill raced us, hand back to the
+        # dual-target break-even path instead of re-bracketing.
+        if self._rebracket_target_orders(trade, token, new_target, open_qty, tick):
+            return
+
+        trade.metadata["original_stop_loss"] = original_stop
+        trade.stop_loss = new_stop
+        trade.target = new_target
+        trade.metadata["breakeven_applied"] = True
+        trade.metadata["breakeven_stop"] = new_stop
+        trade.metadata["time_rebracket_applied"] = True
+        trade.metadata["time_rebracket_target"] = new_target
+        trade.metadata["scale_out_qty"] = 0  # T1 abandoned; the whole position is one bracket now
+
+        # Resting protective stop (only when not software-exit-only): cancel + replace at entry.
+        stop_order_id = str(trade.metadata.get("stop_order_id", ""))
+        if stop_order_id and not self.live_config.software_exit_only and self.live_config.place_protective_stop:
+            cancelled = self._cancel_order_verified(trade, stop_order_id, "STOP", token)
+            if cancelled is not None and cancelled.is_success:
+                exit_price = cancelled.average_price or cancelled.price or cancelled.trigger_price or new_stop
+                self._close_blended(trade, exit_price, self._now(), ExitReason.BREAKEVEN, TradeStatus.CLOSED)
+                if self.active_trade and self.active_trade.trade_id == trade.trade_id:
+                    self.active_trade = None
+                self._persist_trade_state(trade)
+                self.audit.log_trade(
+                    self._trade_row(trade, token, "STOP_FILLED_DURING_REBRACKET", "Protective stop filled while re-bracketing", tick, exit_order=cancelled)
+                )
+                return
+            new_stop_order = self._place_stop_order(trade, token)
+            trade.metadata["stop_order_id"] = new_stop_order.order_id if new_stop_order else ""
+
+        self._move_gtt_stop(trade, token, tick)
+
+        minutes = float(getattr(self.strategy_config, "time_breakeven_minutes", 15.0) or 15.0)
+        self.audit.log_trade(
+            self._trade_row(
+                trade, token, "TIME_REBRACKET",
+                f"Re-bracketed after {minutes:g} min without T1: target->{new_target:.2f}, stop->{new_stop:.2f}",
+                tick,
+            )
+        )
+        self._persist_trade_state(trade)
+        logger.info(
+            "Live time re-bracket applied session_id={} trade_id={} symbol={} new_target={} new_stop={} qty={}",
+            self.session_id, trade.trade_id, trade.symbol, new_target, new_stop, open_qty,
+        )
+
+    def _rebracket_target_orders(
+        self, trade: Trade, token: int, new_target: float, open_qty: int, tick: Optional[MarketTick]
+    ) -> bool:
+        """Point the resting target order(s) at the reduced target.
+
+        Dual-target: modify T1 in place to (new_target, full open qty) and cancel T2 —
+        one modify + one cancel, keeping the modified order's queue priority. Single
+        target: modify it to the new price. Returns True if a T1 fill raced us (the
+        caller then defers to the dual-target break-even path).
+        """
+        t1_id = str(trade.metadata.get("target1_order_id", ""))
+        t2_id = str(trade.metadata.get("target2_order_id", ""))
+        single_id = str(trade.metadata.get("target_order_id", ""))
+
+        if t1_id and t2_id:
+            t1_snap = self._get_order_snapshot(t1_id, "T1 status lookup before re-bracket")
+            if t1_snap is not None and t1_snap.is_success:
+                self._book_live_partial(trade, token, tick)
+                return True
+            self._cancel_order_verified(trade, t2_id, "TARGET2", token)
+            self._modify_target_order(trade, t1_id, new_target, open_qty, "TARGET1", token)
+            trade.metadata["target_order_id"] = t1_id
+            trade.metadata["target1_order_id"] = ""
+            trade.metadata["target2_order_id"] = ""
+            return False
+
+        if single_id:
+            self._modify_target_order(trade, single_id, new_target, None, "TARGET", token)
+        return False
+
+    def _modify_target_order(
+        self, trade: Trade, order_id: str, price: float, quantity: Optional[int], role: str, token: int
+    ) -> None:
+        if not order_id or not self.live_config.place_target_order:
+            return
+        try:
+            modified = self.order_client.modify_order(
+                order_id, price=price, quantity=quantity, variety=self.live_config.order_variety
+            )
+        except Exception as exc:
+            logger.exception("{} order re-bracket modify failed order_id={}: {}", role, order_id, exc)
+            self._log_failure(
+                component="ORDER_MANAGER",
+                reason=f"Could not modify {role} order for time re-bracket",
+                exc=exc,
+                recovery_action="Check Kite order book; the resting target may still be at the old level",
+                severity="ERROR",
+            )
+            return
+        updates: dict[str, Any] = {"price": price}
+        if quantity is not None:
+            updates["quantity"] = int(quantity)
+        self._state.update_by_order_id(order_id, updates)
+        self.audit.log_order(
+            self._order_row(role, modified, f"{role} re-bracketed to {price:.2f}", context=self._trade_order_context(trade, token))
+        )
+
+    def _move_gtt_stop(self, trade: Trade, token: int, tick: Optional[MarketTick]) -> None:
+        """Move the GTT stop backup to the current trade.stop_loss for the full open qty."""
+        if not self.live_config.place_gtt_stop_backup or not self.live_config.software_exit_only:
+            return
+        state_key = self._trade_state_key(trade, "GTT_STOP")
+        persisted = self._state.get(state_key)
+        trigger_id = str(trade.metadata.get("gtt_stop_trigger_id") or persisted.get("trigger_id") or "")
+        if not trigger_id or persisted.get("deleted"):
+            return
+        live_tick = tick or self.tick_store.get(token)
+        if live_tick is None:
+            logger.warning("No tick to move GTT stop on re-bracket trade_id={}; leaving prior GTT", trade.trade_id)
+            return
+        remaining = self._open_quantity(trade)
+        orders = [
+            {
+                "exchange": self.strategy_config.exchange,
+                "tradingsymbol": trade.symbol,
+                "transaction_type": Side.SELL.value,
+                "quantity": remaining,
+                "order_type": "MARKET",
+                "product": self.live_config.order_product,
+            }
+        ]
+        try:
+            modified_id = self.order_client.modify_gtt(
+                trigger_id=trigger_id,
+                trigger_type="single",
+                symbol=trade.symbol,
+                exchange=self.strategy_config.exchange,
+                trigger_values=[trade.stop_loss],
+                last_price=live_tick.last_price,
+                orders=orders,
+            )
+        except Exception as exc:
+            logger.exception("GTT stop move failed on re-bracket trade_id={} trigger_id={}: {}", trade.trade_id, trigger_id, exc)
+            self._log_failure(
+                component="GTT",
+                reason="GTT stop move failed during time re-bracket",
+                exc=exc,
+                recovery_action="Broker-side GTT may still be at the old stop; verify and adjust manually",
+                severity="ERROR",
+            )
+            self.audit.log_order(self._gtt_order_row(trade, token, trigger_id, "MODIFY_FAILED", f"GTT re-bracket move failed: {exc}", live_tick))
+            return
+        trade.metadata["gtt_stop_trigger_id"] = modified_id
+        self._state.record(
+            state_key,
+            {"trigger_id": modified_id, "quantity": remaining, "trigger_price": trade.stop_loss, "order_type": "MARKET", "deleted": False},
+        )
+        self.audit.log_order(self._gtt_order_row(trade, token, modified_id, "MODIFIED", f"GTT stop moved to break-even {trade.stop_loss:.2f}", live_tick))
 
     def _force_exit_trade(self, trade: Trade, token: int, total_checks: int) -> LiveExecutionResult:
         """Square off an open trade at the force-exit cutoff (backtest parity).
@@ -1003,6 +1227,15 @@ class LiveSignalExecutor:
     def _dual_target_enabled(self) -> bool:
         return bool(getattr(self.strategy_config, "dual_target", False))
 
+    def _t1_r_multiple(self) -> float:
+        """R multiple at which the first lot (T1) books. 0 -> auto = RR/2; capped at RR.
+        Mirrors the backtest BacktestEngine._t1_r_multiple."""
+        rr = float(self.strategy_config.risk_reward)
+        t1_r = float(getattr(self.strategy_config, "dual_target_t1_r", 0.0) or 0.0)
+        if t1_r <= 0:
+            return rr / 2.0
+        return min(t1_r, rr)
+
     def _apply_scale_out_plan(self, signal: Signal, base_quantity: int) -> tuple[Signal, int]:
         """Double the order quantity and stamp scale-out metadata when dual-target is on.
 
@@ -1013,12 +1246,16 @@ class LiveSignalExecutor:
         """
         if not self._dual_target_enabled() or base_quantity <= 0:
             return signal, base_quantity
-        half_target = round_to_tick((signal.entry_price + signal.target) / 2.0, self.tick_size, "nearest")
+        rr = float(self.strategy_config.risk_reward)
+        t1_fraction = (self._t1_r_multiple() / rr) if rr > 0 else 0.5
+        t1_target = round_to_tick(
+            signal.entry_price + t1_fraction * (signal.target - signal.entry_price), self.tick_size, "nearest"
+        )
         scaled = replace(
             signal,
             metadata={
                 **signal.metadata,
-                "scale_out_target": half_target,
+                "scale_out_target": t1_target,
                 "scale_out_qty": base_quantity,
                 "scale_out_done": False,
                 "breakeven_on_partial": bool(getattr(self.strategy_config, "dual_target_breakeven", False)),
@@ -1888,12 +2125,19 @@ class LiveSignalExecutor:
             return f"{exit_reason.value} exit order {exit_order.status.lower()}{detail}; retrying exit"
         return f"{exit_reason.value} exit order not complete yet; retrying exit"
 
-    def _next_monitor_timeout(self, deadline: Optional[float], force_exit_dt: Optional[datetime] = None) -> float:
+    def _next_monitor_timeout(
+        self,
+        deadline: Optional[float],
+        force_exit_dt: Optional[datetime] = None,
+        rebracket_dt: Optional[datetime] = None,
+    ) -> float:
         candidates: list[float] = []
         if deadline is not None:
             candidates.append(max(0.0, deadline - monotonic()))
         if force_exit_dt is not None:
             candidates.append(max(0.0, (force_exit_dt - self._now()).total_seconds()))
+        if rebracket_dt is not None:
+            candidates.append(max(0.0, (rebracket_dt - self._now()).total_seconds()))
         if not candidates:
             return 24 * 60 * 60
         return min(candidates)

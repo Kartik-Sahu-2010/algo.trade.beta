@@ -280,8 +280,11 @@ def _strategy_config_for_instrument(
         max_quantity=max(1, int(common.get("effective_qty") or common.get("qty") or 1))
         * (2 if bool(common.get("dual_target", False)) else 1),
         dual_target=bool(common.get("dual_target", False)),
+        dual_target_t1_r=float(common.get("dual_target_t1_r", 0.0)),
         dual_target_breakeven=bool(common.get("dual_target_breakeven", False)),
         breakeven_buffer_r=float(common.get("breakeven_buffer_r", 0.0)),
+        time_breakeven_enabled=bool(common.get("time_breakeven_enabled", False)),
+        time_breakeven_minutes=float(common.get("time_breakeven_minutes", 15.0)),
     )
 
 

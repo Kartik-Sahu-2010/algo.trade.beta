@@ -91,12 +91,19 @@ class FakeLiveOrderClient:
         self.orders[order_id] = cancelled
         return cancelled
 
-    def modify_order(self, order_id: str, *, price: float, variety: str = "regular") -> OrderSnapshot:
+    def modify_order(
+        self, order_id: str, *, price: float, quantity: Optional[int] = None, variety: str = "regular"
+    ) -> OrderSnapshot:
         self.modified_orders.append((order_id, float(price)))
         snapshot = self.orders.get(order_id)
         if snapshot is None:
-            return OrderSnapshot(order_id=order_id, status="OPEN", price=float(price))
+            return OrderSnapshot(
+                order_id=order_id, status="OPEN", price=float(price),
+                quantity=int(quantity) if quantity is not None else 0,
+            )
         updated = replace(snapshot, price=float(price))
+        if quantity is not None:
+            updated = replace(updated, quantity=int(quantity), pending_quantity=int(quantity))
         # Re-evaluate the marketable fill at the new price (BUY LIMIT vs the ask).
         if updated.side == Side.BUY.value and updated.order_type == "LIMIT":
             ask = self._resolve_ask(OrderRequest(
