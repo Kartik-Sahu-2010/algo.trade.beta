@@ -231,6 +231,37 @@ def _add_trade_markers(fig: go.Figure, trades_df: pd.DataFrame, chart_end: objec
                 row=1, col=1,
             )
 
+    # Time re-bracket markers (no T1 booked): stop→entry (SSL) and target→entry+buffer (STT).
+    if "time_breakeven_applied" in trades_df.columns and "time_breakeven_time" in trades_df.columns:
+        rebr = trades_df[trades_df["time_breakeven_applied"].fillna(False).astype(bool)]
+        ssl = rebr.dropna(subset=["time_breakeven_time", "time_breakeven_stop"])
+        if not ssl.empty:
+            fig.add_trace(
+                go.Scatter(
+                    x=ssl["time_breakeven_time"],
+                    y=ssl["time_breakeven_stop"],
+                    mode="markers",
+                    name="SSL (stop→entry)",
+                    marker=dict(symbol="circle", size=10, color="magenta"),
+                    hovertemplate="SSL: %{y:.2f}<br>%{x}",
+                ),
+                row=1, col=1,
+            )
+        if "time_breakeven_target" in rebr.columns:
+            stt = rebr.dropna(subset=["time_breakeven_time", "time_breakeven_target"])
+            if not stt.empty:
+                fig.add_trace(
+                    go.Scatter(
+                        x=stt["time_breakeven_time"],
+                        y=stt["time_breakeven_target"],
+                        mode="markers",
+                        name="STT (target→entry+buffer)",
+                        marker=dict(symbol="circle", size=10, color="darkviolet"),
+                        hovertemplate="STT: %{y:.2f}<br>%{x}",
+                    ),
+                    row=1, col=1,
+                )
+
     if not exits.empty:
         # Land the final marker on the real remaining-lot price, not the blended exit.
         exits = exits.copy()
@@ -328,6 +359,8 @@ def render_lightweight_chart(
             trades_df["exit_time"] = _to_kolkata_wall_series(trades_df["exit_time"])
         if "partial_exit_time" in trades_df.columns:
             trades_df["partial_exit_time"] = _to_kolkata_wall_series(trades_df["partial_exit_time"])
+        if "time_breakeven_time" in trades_df.columns:
+            trades_df["time_breakeven_time"] = _to_kolkata_wall_series(trades_df["time_breakeven_time"])
 
     df["_t"] = df["timestamp"].apply(_to_lightweight_unix)
 
@@ -415,6 +448,30 @@ def render_lightweight_chart(
                     "color":    "#fb8c00",
                     "shape":    "arrowDown",
                     "text":     f"T1 exit {partial_px:.0f} ({partial_pnl:+.0f})",
+                    "size":     1,
+                })
+            # Time re-bracket — on the candle where the time threshold crossed (no T1
+            # booked): stop rises to entry (SSL) and target drops to entry + buffer (STT).
+            ssl_time   = tr.get("time_breakeven_time")
+            ssl_stop   = tr.get("time_breakeven_stop")
+            ssl_target = tr.get("time_breakeven_target")
+            rebracketed = bool(tr.get("time_breakeven_applied"))
+            if show_sl and rebracketed and pd.notna(ssl_time) and pd.notna(ssl_stop):
+                markers.append({
+                    "time":     _to_lightweight_unix(ssl_time),
+                    "position": "belowBar",
+                    "color":    "#8e24aa",
+                    "shape":    "circle",
+                    "text":     f"SSL {ssl_stop:.0f}",
+                    "size":     1,
+                })
+            if show_target and rebracketed and pd.notna(ssl_time) and pd.notna(ssl_target):
+                markers.append({
+                    "time":     _to_lightweight_unix(ssl_time),
+                    "position": "aboveBar",
+                    "color":    "#8e24aa",
+                    "shape":    "circle",
+                    "text":     f"STT {ssl_target:.0f}",
                     "size":     1,
                 })
             # Final exit — the remaining lot, on its own candle at the real leg price.

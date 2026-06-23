@@ -34,8 +34,11 @@ class BacktestFormValues:
     csv_path: str | None
     max_stop_loss_points: float = 0.0
     dual_target: bool = False
+    dual_target_t1_r: float = 0.0
     dual_target_breakeven: bool = False
     breakeven_buffer_r: float = 0.0
+    time_breakeven_enabled: bool = False
+    time_breakeven_minutes: float = 15.0
     run_requested: bool = False
 
 

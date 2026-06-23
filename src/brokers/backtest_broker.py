@@ -108,18 +108,27 @@ class BacktestBroker(Broker):
 
         trade.exit_time = candle_timestamp
 
-        # Effective stop: after a dual-target partial fill with breakeven enabled, the
-        # remaining lot's stop is the breakeven level; otherwise the original stop. The
-        # original `trade.stop_loss` is kept untouched so it stays the risk basis.
+        # Time-based re-bracket: after the configured time without booking T1, drop the
+        # target to entry + buffer and raise the stop to entry. Skipped on force-exit
+        # candles, which square off at the close regardless.
+        if not is_force_exit:
+            self._maybe_apply_time_rebracket(trade, candle_high, candle_timestamp)
+
+        # Effective stop/target: a dual-target partial fill or the time re-bracket can
+        # override them via metadata. The original `trade.stop_loss` / `trade.target` are
+        # kept untouched so they stay the risk / return basis.
         stop_level = trade.metadata.get("active_stop")
         if stop_level is None:
             stop_level = trade.stop_loss
+        target_level = trade.metadata.get("active_target")
+        if target_level is None:
+            target_level = trade.target
         stop_reason = (
             ExitReason.BREAKEVEN if trade.metadata.get("breakeven_applied") else ExitReason.STOP_LOSS
         )
 
         sl_hit = candle_low <= stop_level
-        tgt_hit = candle_high >= trade.target
+        tgt_hit = candle_high >= target_level
         exit_policy = trade.metadata.get("exit_policy")
         partial_hit = self._partial_target_hit(trade, candle_high)
 
@@ -133,7 +142,7 @@ class BacktestBroker(Broker):
             if tgt_hit:
                 if partial_hit:
                     self._book_partial(trade, candle_timestamp)
-                self._finalize_exit(trade, trade.target, ExitReason.TARGET, candle_timestamp)
+                self._finalize_exit(trade, target_level, ExitReason.TARGET, candle_timestamp)
                 return True
             if candle_slow_ema is not None and candle_close < candle_slow_ema:
                 if partial_hit:
@@ -152,7 +161,7 @@ class BacktestBroker(Broker):
             elif self.fill_policy == FillPolicy.OPTIMISTIC:
                 if partial_hit:
                     self._book_partial(trade, candle_timestamp)
-                self._finalize_exit(trade, trade.target, ExitReason.TARGET, candle_timestamp)
+                self._finalize_exit(trade, target_level, ExitReason.TARGET, candle_timestamp)
             else:
                 self._finalize_exit(
                     trade, stop_level, stop_reason, candle_timestamp, TradeStatus.AMBIGUOUS
@@ -166,7 +175,7 @@ class BacktestBroker(Broker):
         if tgt_hit:
             if partial_hit:
                 self._book_partial(trade, candle_timestamp)
-            self._finalize_exit(trade, trade.target, ExitReason.TARGET, candle_timestamp)
+            self._finalize_exit(trade, target_level, ExitReason.TARGET, candle_timestamp)
             return True
 
         if partial_hit:
@@ -174,6 +183,71 @@ class BacktestBroker(Broker):
             return False
 
         return False
+
+    # ------------------------------------------------------------------
+    # Time-based re-bracket
+    # ------------------------------------------------------------------
+
+    def _maybe_apply_time_rebracket(
+        self,
+        trade: Trade,
+        candle_high: float,
+        candle_timestamp,
+    ) -> None:
+        """
+        Re-bracket a trade that has been open for at least its configured time threshold
+        without booking its first target (T1) or hitting the full target.
+
+        The target drops to entry + buffer (a long) and the stop rises to entry, installed
+        as the `active_target` / `active_stop` overrides. The normal exit logic then takes
+        whichever level price touches first (CONSERVATIVE breaks a same-candle tie to the
+        stop, i.e. break-even). The original `trade.target` / `trade.stop_loss` are kept as
+        the return / risk basis. Because T1 was not reached, the dual-target scale-out is
+        dropped (its T1 limit no longer applies).
+
+        Trades that already booked T1, or where T1 fills on this candle, are left to the
+        dual-target breakeven and not re-bracketed.
+        """
+        if not trade.metadata.get("time_breakeven_enabled"):
+            return
+        if trade.metadata.get("time_breakeven_applied"):
+            return
+        if trade.metadata.get("scale_out_done", False):
+            return
+        if self._partial_target_hit(trade, candle_high):
+            return
+
+        entry_time = trade.entry_time
+        if entry_time is None or candle_timestamp is None:
+            return
+
+        threshold = float(trade.metadata.get("time_breakeven_minutes", 15.0) or 15.0)
+        elapsed_minutes = (candle_timestamp - entry_time).total_seconds() / 60.0
+        if elapsed_minutes < threshold:
+            return
+
+        buffer = float(trade.metadata.get("time_breakeven_buffer", 0.0) or 0.0)
+        new_target = (
+            trade.entry_price + buffer if trade.side == Side.BUY else trade.entry_price - buffer
+        )
+        new_stop = trade.entry_price
+
+        trade.metadata["active_stop"] = new_stop
+        trade.metadata["active_target"] = new_target
+        trade.metadata["scale_out_target"] = None
+        trade.metadata["breakeven_applied"] = True
+        trade.metadata["breakeven_stop"] = new_stop
+        trade.metadata["time_breakeven_applied"] = True
+        trade.metadata["time_breakeven_stop"] = new_stop
+        trade.metadata["time_breakeven_target"] = new_target
+        trade.metadata["time_breakeven_time"] = candle_timestamp
+        logger.info(
+            "[BT] Time re-bracket  id={}  stop={:.2f}  target={:.2f}  elapsed_min={:.1f}",
+            trade.trade_id,
+            new_stop,
+            new_target,
+            elapsed_minutes,
+        )
 
     # ------------------------------------------------------------------
     # Dual-target scale-out helpers

@@ -78,6 +78,7 @@ def test_strategy_insight_config_uses_sidebar_rr_and_dual_target_break_even() ->
         from_date=date(2026, 6, 1),
         to_date=date(2026, 6, 10),
         rr=3.5,
+        max_stop_loss_points=7.5,
         force_exit_h=15,
         force_exit_m=10,
         effective_qty=75,
@@ -86,14 +87,21 @@ def test_strategy_insight_config_uses_sidebar_rr_and_dual_target_break_even() ->
         max_capital=200000.0,
         fill_policy=FillPolicy.CONSERVATIVE.value,
         dual_target=True,
+        dual_target_t1_r=1.5,
         dual_target_breakeven=True,
         breakeven_buffer_r=1.25,
+        time_breakeven_enabled=True,
+        time_breakeven_minutes=20.0,
     )
 
     config = _strategy_config(values, 12345, "NIFTY 23500 CE", 9, 21)
 
     assert config.mode == TradingMode.BACKTEST
     assert config.risk_reward == pytest.approx(3.5)
+    assert config.max_stop_loss_points == pytest.approx(7.5)
     assert config.dual_target is True
+    assert config.dual_target_t1_r == pytest.approx(1.5)
     assert config.dual_target_breakeven is True
     assert config.breakeven_buffer_r == pytest.approx(1.25)
+    assert config.time_breakeven_enabled is True
+    assert config.time_breakeven_minutes == pytest.approx(20.0)

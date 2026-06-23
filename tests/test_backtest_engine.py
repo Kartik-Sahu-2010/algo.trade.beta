@@ -312,6 +312,150 @@ class TestBacktestEngine:
         assert row["exit_reason"] == ExitReason.TARGET.value
         assert float(row["pnl"]) == pytest.approx(42.0)              # +14 (R/2) + 28 (R)
 
+    def test_time_rebracket_reduced_target_hit_abandons_original(self):
+        """After the threshold the target drops to entry+buffer; original full target is gone."""
+        base = _make_scenario_df()
+        # entry 09:25=109, original SL=95, original target=137. buffer 2 → new target 111, new stop 109.
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 120, "low": 110, "close": 115, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 115, "high": 118, "low": 112, "close": 116, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+            # 15 min: re-bracket → target 111, stop 109. high 110 < 111, low 110 > 109 → no exit yet.
+            {"timestamp": _ts("2025-01-02", "09:40"), "open": 110, "high": 110, "low": 110, "close": 110, "ema3": 105.0, "ema5": 94.0, "volume": 1000},
+            # Candle ranges up to 138 (past the OLD 137 target) but exits at the NEW target 111.
+            {"timestamp": _ts("2025-01-02", "09:45"), "open": 110, "high": 138, "low": 110, "close": 130, "ema3": 106.0, "ema5": 95.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(time_breakeven_enabled=True, time_breakeven_minutes=15, breakeven_buffer_points=2.0)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert bool(row["time_breakeven_applied"]) is True
+        assert float(row["time_breakeven_target"]) == pytest.approx(111.0)
+        assert float(row["time_breakeven_stop"]) == pytest.approx(109.0)
+        assert row["exit_reason"] == ExitReason.TARGET.value
+        # Exits at the reduced target 111 (+2), NOT the abandoned 137 (+28).
+        assert float(row["exit_price"]) == pytest.approx(111.0)
+        assert float(row["pnl"]) == pytest.approx(2.0)
+        # Original target/stop preserved as the return/risk basis.
+        assert float(row["target"]) == pytest.approx(137.0)
+        assert float(row["stop_loss"]) == pytest.approx(95.0)
+
+    def test_time_rebracket_breakeven_stop_hit(self):
+        """After the threshold, a dip to entry exits at break-even (scratch)."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 112, "low": 110, "close": 110, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 110, "high": 112, "low": 110, "close": 110, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+            # 15 min: re-bracket → target 111, stop 109. flat at 110 → no exit yet.
+            {"timestamp": _ts("2025-01-02", "09:40"), "open": 110, "high": 110, "low": 110, "close": 110, "ema3": 105.0, "ema5": 94.0, "volume": 1000},
+            # Dip to 108 (≤ new stop 109) and high 110 (< new target 111) → break-even at 109.
+            {"timestamp": _ts("2025-01-02", "09:45"), "open": 110, "high": 110, "low": 108, "close": 109, "ema3": 106.0, "ema5": 95.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(time_breakeven_enabled=True, time_breakeven_minutes=15, breakeven_buffer_points=2.0)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert bool(row["time_breakeven_applied"]) is True
+        assert float(row["time_breakeven_stop"]) == pytest.approx(109.0)
+        assert row["exit_reason"] == ExitReason.BREAKEVEN.value
+        assert float(row["exit_price"]) == pytest.approx(109.0)
+        assert float(row["pnl"]) == pytest.approx(0.0)
+
+    def test_time_rebracket_same_candle_conflict_is_conservative(self):
+        """A candle touching both new target and new stop → CONSERVATIVE picks break-even."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 112, "low": 110, "close": 110, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 110, "high": 112, "low": 110, "close": 110, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+            # 15 min: re-bracket → target 111, stop 109. flat → no exit yet.
+            {"timestamp": _ts("2025-01-02", "09:40"), "open": 110, "high": 110, "low": 110, "close": 110, "ema3": 105.0, "ema5": 94.0, "volume": 1000},
+            # Touches both 111 (target) and 109 (stop) → CONSERVATIVE → break-even at 109.
+            {"timestamp": _ts("2025-01-02", "09:45"), "open": 110, "high": 113, "low": 107, "close": 110, "ema3": 106.0, "ema5": 95.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(time_breakeven_enabled=True, time_breakeven_minutes=15, breakeven_buffer_points=2.0, fill_policy=FillPolicy.CONSERVATIVE)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert row["exit_reason"] == ExitReason.BREAKEVEN.value
+        assert float(row["exit_price"]) == pytest.approx(109.0)
+        assert float(row["pnl"]) == pytest.approx(0.0)
+
+    def test_time_breakeven_not_applied_when_target_hits_first(self):
+        """Target reached before the threshold → no time-based shift."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 138, "low": 109, "close": 135, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(time_breakeven_enabled=True, time_breakeven_minutes=15)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert bool(row["time_breakeven_applied"]) is False
+        assert row["exit_reason"] == ExitReason.TARGET.value
+
+    def test_time_breakeven_skipped_after_t1_booked(self):
+        """Dual-target trade that booked T1 is left to the dual-target breakeven."""
+        base = _make_scenario_df()
+        # R/2 target = (109 + 137) / 2 = 123.
+        extra = [
+            # T1 books at 123 → scale_out_done.
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 124, "low": 120, "close": 122, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 120, "high": 121, "low": 110, "close": 115, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+            # 15 min out, but T1 already booked → time-based shift must not engage; full target hit.
+            {"timestamp": _ts("2025-01-02", "09:40"), "open": 115, "high": 138, "low": 114, "close": 137, "ema3": 105.0, "ema5": 94.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, time_breakeven_enabled=True, time_breakeven_minutes=15)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert bool(row["scaled_out"]) is True
+        assert bool(row["time_breakeven_applied"]) is False
+        assert row["exit_reason"] == ExitReason.TARGET.value
+        assert float(row["pnl"]) == pytest.approx(42.0)        # +14 (R/2) + 28 (R)
+
+    def test_dual_target_configurable_t1_level(self):
+        """dual_target_t1_r moves where the first lot books (default RR/2)."""
+        base = _make_scenario_df()
+        # entry=109, SL=95, risk=14, rr=2 → full target=137. t1_r=1.5 → T1 = 109 + 1.5*14 = 130.
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 131, "low": 120, "close": 128, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 128, "high": 138, "low": 127, "close": 136, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_t1_r=1.5)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert float(row["first_target"]) == pytest.approx(130.0)
+        assert bool(row["scaled_out"]) is True
+        assert row["exit_reason"] == ExitReason.TARGET.value
+        # T1 lot +21 (130) + runner +28 (137) = 49.
+        assert float(row["pnl"]) == pytest.approx(49.0)
+
+    def test_breakeven_buffer_capped_at_configured_t1(self):
+        """Break-even buffer is capped at the (configurable) T1 level, not RR/2."""
+        base = _make_scenario_df()
+        # t1_r=1.5 → T1=130. buffer_r=5.0 is capped at t1_r=1.5 → BE stop = 109 + 1.5*14 = 130.
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 131, "low": 120, "close": 128, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 128, "high": 129, "low": 129, "close": 129, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_breakeven=True, dual_target_t1_r=1.5, breakeven_buffer_r=5.0)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert float(row["first_target"]) == pytest.approx(130.0)
+        # Buffer (5.0 R) clamps to T1 (1.5 R) → BE stop at 130, not entry+5R.
+        assert float(row["breakeven_stop"]) == pytest.approx(130.0)
+        assert row["exit_reason"] == ExitReason.BREAKEVEN.value
+        # T1 lot +21 (130) + runner +21 (BE 130) = 42.
+        assert float(row["pnl"]) == pytest.approx(42.0)
+
     def test_conservative_fill_policy_stop_wins(self):
         """When both SL and target in same candle, CONSERVATIVE = stop first."""
         base = _make_scenario_df()

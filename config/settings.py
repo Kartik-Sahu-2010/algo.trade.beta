@@ -104,6 +104,15 @@ class StrategyConfig(BaseSettings):
             "partial. The breakeven add-on below stays backtest-only."
         ),
     )
+    dual_target_t1_r: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "R multiple at which the dual-target first lot (T1) books. 0 = auto = "
+            "risk_reward / 2 (the legacy half-target). Capped at risk_reward. No effect "
+            "unless dual_target is on. The breakeven buffer is capped at this level."
+        ),
+    )
     dual_target_breakeven: bool = Field(
         default=False,
         description=(
@@ -128,6 +137,29 @@ class StrategyConfig(BaseSettings):
         description=(
             "Legacy absolute points added above entry (BUY) when dual_target_breakeven "
             "moves the stop to breakeven. Used only when breakeven_buffer_r is 0."
+        ),
+    )
+    time_breakeven_enabled: bool = Field(
+        default=False,
+        description=(
+            "Time-based re-bracket (backtest only). When an open trade has been live for "
+            "at least `time_breakeven_minutes` without booking its first target (T1 for "
+            "dual-target, or simply without hitting the target for single-target), "
+            "re-bracket it: the target drops to entry + the breakeven buffer and the stop "
+            "rises to entry. Whichever level price touches first wins (CONSERVATIVE breaks "
+            "a same-candle tie to the stop / break-even). The original full target is "
+            "abandoned and the dual-target scale-out is dropped. Trades that already booked "
+            "T1 keep the dual-target breakeven. Original target/stop are preserved as the "
+            "return/risk basis; only the live exit check uses the re-bracketed levels."
+        ),
+    )
+    time_breakeven_minutes: float = Field(
+        default=15.0,
+        gt=0,
+        description=(
+            "Minutes since entry after which time_breakeven_enabled re-brackets the trade "
+            "(target -> entry + buffer, stop -> entry). The re-bracket fires on the first "
+            "candle whose timestamp is at least this many minutes after the entry candle."
         ),
     )
 

@@ -63,11 +63,13 @@ def rolling_signature(values: BacktestFormValues, offset_count: int) -> tuple:
     return (
         "rolling", values.opt_underlying, str(values.opt_expiry), int(offset_count),
         values.timeframe, str(values.from_date), str(values.to_date),
-        values.fast_ema, values.slow_ema, values.rr, values.wait_min,
+        values.fast_ema, values.slow_ema, values.rr, values.max_stop_loss_points, values.wait_min,
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
         values.fill_policy, values.strategy_key, bool(values.dual_target),
+        float(values.dual_target_t1_r),
         bool(values.dual_target_breakeven), float(values.breakeven_buffer_r),
+        bool(values.time_breakeven_enabled), float(values.time_breakeven_minutes),
     )
 
 

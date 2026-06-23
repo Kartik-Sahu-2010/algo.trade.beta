@@ -56,8 +56,11 @@ class SweepConfig:
     fill_policy: str
     strategy_key: str
     dual_target: bool = False
+    dual_target_t1_r: float = 0.0
     dual_target_breakeven: bool = False
     breakeven_buffer_r: float = 0.0
+    time_breakeven_enabled: bool = False
+    time_breakeven_minutes: float = 15.0
 
 
 def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
@@ -68,7 +71,9 @@ def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
         values.fill_policy, values.strategy_key, bool(values.dual_target),
+        float(values.dual_target_t1_r),
         bool(values.dual_target_breakeven), float(values.breakeven_buffer_r),
+        bool(values.time_breakeven_enabled), float(values.time_breakeven_minutes),
     )
 
 
@@ -169,8 +174,11 @@ def _sweep_config(values: BacktestFormValues, strike_count: int) -> SweepConfig:
         fill_policy=values.fill_policy,
         strategy_key=values.strategy_key,
         dual_target=bool(values.dual_target),
+        dual_target_t1_r=float(values.dual_target_t1_r),
         dual_target_breakeven=bool(values.dual_target_breakeven),
         breakeven_buffer_r=float(values.breakeven_buffer_r),
+        time_breakeven_enabled=bool(values.time_breakeven_enabled),
+        time_breakeven_minutes=float(values.time_breakeven_minutes),
     )
 
 
@@ -196,7 +204,16 @@ def _run_series_trades(
     use_dual = cfg.dual_target if dual_target is None else dual_target
 
     symbol = resolve_nfo_tradingsymbol(underlying, cfg.expiry, strike, opt_type) or f"{underlying}{int(strike)}{opt_type}"
-    config = StrategyConfig(
+    config = sweep_strategy_config(cfg, symbol, token, use_dual)
+    strategy = create_strategy(cfg.strategy_key, config)
+    result = BacktestEngine(strategy, config).run(candles)
+    return result.trades
+
+
+def sweep_strategy_config(cfg: SweepConfig, symbol: str, token: int, use_dual: bool) -> StrategyConfig:
+    """Build the StrategyConfig for one sweep leg. Kept pure/separate so the knob wiring
+    (every SweepConfig field reaching StrategyConfig) is unit-testable."""
+    return StrategyConfig(
         strategy_key=cfg.strategy_key,
         symbol=symbol,
         exchange="NFO",
@@ -219,12 +236,12 @@ def _run_series_trades(
         fill_policy=FillPolicy(cfg.fill_policy),
         mode=TradingMode.BACKTEST,
         dual_target=bool(use_dual),
+        dual_target_t1_r=float(cfg.dual_target_t1_r),
         dual_target_breakeven=bool(cfg.dual_target_breakeven),
         breakeven_buffer_r=float(cfg.breakeven_buffer_r),
+        time_breakeven_enabled=bool(cfg.time_breakeven_enabled),
+        time_breakeven_minutes=float(cfg.time_breakeven_minutes),
     )
-    strategy = create_strategy(cfg.strategy_key, config)
-    result = BacktestEngine(strategy, config).run(candles)
-    return result.trades
 
 
 def _backtest_variant(provider, cfg: SweepConfig, strike: float, opt_type: str, underlying: str) -> np.ndarray | None:

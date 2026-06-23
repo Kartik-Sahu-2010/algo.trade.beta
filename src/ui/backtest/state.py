@@ -53,8 +53,11 @@ def init_form_defaults() -> None:
     set_default("bt_rr", saved.get("rr"), float)
     set_default("bt_max_stop_loss_points", saved.get("max_stop_loss_points"), float)
     set_default("bt_dual_target", saved.get("dual_target"), bool)
+    set_default("bt_dual_target_t1_r", saved.get("dual_target_t1_r"), float)
     set_default("bt_dual_target_breakeven", saved.get("dual_target_breakeven"), bool)
     set_default("bt_breakeven_buffer_r", saved.get("breakeven_buffer_r"), float)
+    set_default("bt_time_breakeven_enabled", saved.get("time_breakeven_enabled"), bool)
+    set_default("bt_time_breakeven_minutes", saved.get("time_breakeven_minutes"), float)
     set_default("bt_wait_min", saved.get("wait_min"), int)
     set_default("bt_force_exit_h", saved.get("force_exit_h"), int)
     set_default("bt_force_exit_m", saved.get("force_exit_m"), int)
@@ -84,8 +87,11 @@ def init_form_defaults() -> None:
         "bt_rr": 4.0,
         "bt_max_stop_loss_points": 0.0,
         "bt_dual_target": False,
+        "bt_dual_target_t1_r": 2.0,
         "bt_dual_target_breakeven": False,
         "bt_breakeven_buffer_r": 0.0,
+        "bt_time_breakeven_enabled": False,
+        "bt_time_breakeven_minutes": 15.0,
         "bt_wait_min": 50,
         "bt_force_exit_h": 15,
         "bt_force_exit_m": 10,
@@ -127,8 +133,11 @@ def form_state_values(
     rr: float,
     max_stop_loss_points: float = 0.0,
     dual_target: bool = False,
+    dual_target_t1_r: float = 0.0,
     dual_target_breakeven: bool = False,
     breakeven_buffer_r: float = 0.0,
+    time_breakeven_enabled: bool = False,
+    time_breakeven_minutes: float = 15.0,
     from_date: date,
     to_date: date,
     wait_min: int,
@@ -158,8 +167,11 @@ def form_state_values(
         "rr": float(rr),
         "max_stop_loss_points": float(max_stop_loss_points),
         "dual_target": bool(dual_target),
+        "dual_target_t1_r": float(dual_target_t1_r),
         "dual_target_breakeven": bool(dual_target_breakeven),
         "breakeven_buffer_r": float(breakeven_buffer_r),
+        "time_breakeven_enabled": bool(time_breakeven_enabled),
+        "time_breakeven_minutes": float(time_breakeven_minutes),
         "from_date": str(from_date),
         "to_date": str(to_date),
         "wait_min": int(wait_min),
@@ -205,8 +217,11 @@ def persist_current_session_state() -> None:
         "rr": float(st.session_state.get("bt_rr", 4.0) or 4.0),
         "max_stop_loss_points": float(st.session_state.get("bt_max_stop_loss_points", 0.0) or 0.0),
         "dual_target": bool(st.session_state.get("bt_dual_target", False)),
+        "dual_target_t1_r": float(st.session_state.get("bt_dual_target_t1_r", 2.0) or 2.0),
         "dual_target_breakeven": bool(st.session_state.get("bt_dual_target_breakeven", False)),
         "breakeven_buffer_r": float(st.session_state.get("bt_breakeven_buffer_r", 0.0) or 0.0),
+        "time_breakeven_enabled": bool(st.session_state.get("bt_time_breakeven_enabled", False)),
+        "time_breakeven_minutes": float(st.session_state.get("bt_time_breakeven_minutes", 15.0) or 15.0),
         "from_date": str(st.session_state.get("bt_from_date", date.today() - timedelta(days=6))),
         "to_date": str(st.session_state.get("bt_to_date", date.today())),
         "wait_min": int(st.session_state.get("bt_wait_min", 50) or 50),

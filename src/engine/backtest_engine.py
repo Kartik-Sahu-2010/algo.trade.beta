@@ -151,30 +151,65 @@ class BacktestEngine:
         Resolve the entry signal and quantity, applying dual-target scale-out.
 
         Dual target (backtest only) is ONE trade taken with two lots sharing a single
-        stop: when price reaches half the selected risk:reward (R/2 — the midpoint
-        between entry and the full target) one lot is booked as a partial exit, and the
-        remaining lot rides to the full target. This stays a single Trade, so it does
-        not increase the trade count; the broker handles the partial fill. Without dual
-        target a single-lot entry on the original signal is returned.
+        stop: when price reaches the configured first-target R multiple (T1 — by default
+        R/2, the midpoint between entry and the full target) one lot is booked as a
+        partial exit, and the remaining lot rides to the full target. This stays a single
+        Trade, so it does not increase the trade count; the broker handles the partial
+        fill. Without dual target a single-lot entry on the original signal is returned.
         """
+        time_be_meta = self._time_breakeven_metadata(signal)
+
         if not self.cfg.dual_target:
+            if time_be_meta:
+                signal = replace(signal, metadata={**signal.metadata, **time_be_meta})
             return signal, self.cfg.quantity
 
         lot = self.cfg.quantity
-        half_target = (signal.entry_price + signal.target) / 2.0
+        rr = float(self.cfg.risk_reward)
+        t1_fraction = (self._t1_r_multiple() / rr) if rr > 0 else 0.5
+        t1_target = signal.entry_price + t1_fraction * (signal.target - signal.entry_price)
         scaled_signal = replace(
             signal,
             metadata={
                 **signal.metadata,
-                "scale_out_target": half_target,
+                "scale_out_target": t1_target,
                 "scale_out_qty": lot,
                 "scale_out_done": False,
                 "breakeven_on_partial": bool(self.cfg.dual_target_breakeven),
                 "breakeven_buffer": self._breakeven_buffer_points(signal),
                 "breakeven_buffer_r": float(getattr(self.cfg, "breakeven_buffer_r", 0.0) or 0.0),
+                **time_be_meta,
             },
         )
         return scaled_signal, lot * 2
+
+    def _time_breakeven_metadata(self, signal) -> dict:
+        """
+        Metadata stamped on every entry when time-based breakeven is enabled.
+
+        The broker uses it to move the stop to breakeven once the trade has been open
+        for `time_breakeven_minutes` without booking its first target. The buffer reuses
+        the same breakeven buffer as the dual-target breakeven.
+        """
+        if not getattr(self.cfg, "time_breakeven_enabled", False):
+            return {}
+        return {
+            "time_breakeven_enabled": True,
+            "time_breakeven_minutes": float(getattr(self.cfg, "time_breakeven_minutes", 15.0) or 15.0),
+            "time_breakeven_buffer": self._breakeven_buffer_points(signal),
+        }
+
+    def _t1_r_multiple(self) -> float:
+        """
+        R multiple at which the dual-target first lot (T1) books. A config value of 0
+        means auto = risk_reward / 2 (the legacy half-target); any positive value is
+        capped at risk_reward so T1 never exceeds the full target.
+        """
+        rr = float(self.cfg.risk_reward)
+        t1_r = float(getattr(self.cfg, "dual_target_t1_r", 0.0) or 0.0)
+        if t1_r <= 0:
+            return rr / 2.0
+        return min(t1_r, rr)
 
     def _breakeven_buffer_points(self, signal) -> float:
         buffer_r = float(getattr(self.cfg, "breakeven_buffer_r", 0.0) or 0.0)
@@ -185,7 +220,7 @@ class BacktestEngine:
         if risk <= 0:
             return 0.0
 
-        max_buffer_r = max(0.0, float(self.cfg.risk_reward) / 2.0)
+        max_buffer_r = max(0.0, self._t1_r_multiple())
         return min(buffer_r, max_buffer_r) * risk
 
     def _prepare_dataframe(self, raw: pd.DataFrame) -> pd.DataFrame:
@@ -292,6 +327,10 @@ class BacktestEngine:
                     "final_exit_price": t.metadata.get("final_exit_price"),
                     "breakeven_applied": bool(t.metadata.get("breakeven_applied", False)),
                     "breakeven_stop": t.metadata.get("breakeven_stop"),
+                    "time_breakeven_applied": bool(t.metadata.get("time_breakeven_applied", False)),
+                    "time_breakeven_stop": t.metadata.get("time_breakeven_stop"),
+                    "time_breakeven_target": t.metadata.get("time_breakeven_target"),
+                    "time_breakeven_time": t.metadata.get("time_breakeven_time"),
                     "stop_loss_is_risk_reference": t.metadata.get("stop_loss_is_risk_reference", False),
                 }
             )

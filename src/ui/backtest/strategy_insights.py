@@ -103,9 +103,13 @@ def strategy_insight_signature(values: BacktestFormValues) -> tuple[object, ...]
         float(values.max_capital),
         values.fill_policy,
         float(values.rr),
+        float(values.max_stop_loss_points),
         bool(values.dual_target),
+        float(values.dual_target_t1_r),
         bool(values.dual_target_breakeven),
         float(values.breakeven_buffer_r),
+        bool(values.time_breakeven_enabled),
+        float(values.time_breakeven_minutes),
         int(values.force_exit_h),
         int(values.force_exit_m),
     )
@@ -413,6 +417,7 @@ def _strategy_config(
         fast_ema_length=fast_ema,
         slow_ema_length=slow_ema,
         risk_reward=float(values.rr),
+        max_stop_loss_points=float(values.max_stop_loss_points),
         wait_minutes_after_open=INSIGHT_WAIT_MINUTES,
         force_exit_hour=int(values.force_exit_h),
         force_exit_minute=int(values.force_exit_m),
@@ -424,8 +429,11 @@ def _strategy_config(
         fill_policy=FillPolicy(values.fill_policy),
         mode=TradingMode.BACKTEST,
         dual_target=bool(values.dual_target),
+        dual_target_t1_r=float(values.dual_target_t1_r),
         dual_target_breakeven=bool(values.dual_target_breakeven),
         breakeven_buffer_r=float(values.breakeven_buffer_r),
+        time_breakeven_enabled=bool(values.time_breakeven_enabled),
+        time_breakeven_minutes=float(values.time_breakeven_minutes),
     )
 
 

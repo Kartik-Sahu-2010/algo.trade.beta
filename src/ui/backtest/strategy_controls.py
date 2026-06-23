@@ -9,7 +9,7 @@ from src.ui.backtest.state import persist_current_session_state
 BREAKEVEN_BUFFER_STEP_R = 0.05
 
 
-def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]:
+def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool, float, bool, float]:
     definitions = list_strategy_definitions()
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
@@ -54,9 +54,25 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]
             on_change=persist_current_session_state,
             help=(
                 "Take each entry with two lots sharing one stop: the first lot exits "
-                "at half the selected Risk:Reward (R/2) and the second lot exits at the "
-                "full target. Stays one trade (partial exit), so the trade count is "
-                "unchanged. Backtest only — paper/live execution ignores this."
+                "at the first-target R multiple (T1, default R/2) and the second lot "
+                "exits at the full target. Stays one trade (partial exit), so the trade "
+                "count is unchanged. Backtest only — paper/live execution ignores this."
+            ),
+        )
+        _clamp_t1_r(rr)
+        dual_target_t1_r = st.slider(
+            "First target (T1) — R multiple",
+            min_value=0.5,
+            max_value=float(rr),
+            step=0.5,
+            key="bt_dual_target_t1_r",
+            format="%.1f R",
+            on_change=persist_current_session_state,
+            disabled=not dual_target,
+            help=(
+                "Where the first lot (T1) books, as an R multiple. Default RR/2 reproduces "
+                "the legacy half-target. Must be below the full target (RR). The break-even "
+                "buffer below is capped at this level."
             ),
         )
         dual_target_breakeven = st.checkbox(
@@ -70,20 +86,45 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]
                 "can only scratch or win. Requires Dual target."
             ),
         )
-        _clamp_breakeven_buffer_r(rr)
+        time_breakeven_enabled = st.checkbox(
+            "Time-based re-bracket",
+            key="bt_time_breakeven_enabled",
+            on_change=persist_current_session_state,
+            help=(
+                "Once a trade has been live for the minutes set below without booking its "
+                "first target, re-bracket it: the target drops to entry + the buffer below "
+                "and the stop rises to entry. Whichever price touches first wins (a tie on "
+                "one candle goes to the stop / break-even). The original full target is "
+                "abandoned. Trades that already booked T1 keep the dual-target break-even. "
+                "Backtest only — shown on the chart as 'SSL' (stop→entry) and 'STT' "
+                "(target→entry+buffer) markers."
+            ),
+        )
+        time_breakeven_minutes = st.number_input(
+            "Re-bracket after (minutes)",
+            min_value=1.0,
+            max_value=375.0,
+            step=1.0,
+            key="bt_time_breakeven_minutes",
+            on_change=persist_current_session_state,
+            disabled=not time_breakeven_enabled,
+            help="Minutes since entry after which the trade is re-bracketed (target→entry+buffer, stop→entry).",
+        )
+        _clamp_breakeven_buffer_r(dual_target_t1_r)
         breakeven_buffer_r = st.slider(
             "Break-even buffer (R, 0 = no buffer)",
             min_value=0.0,
-            max_value=breakeven_buffer_max_r(rr),
+            max_value=breakeven_buffer_max_r(dual_target_t1_r),
             step=BREAKEVEN_BUFFER_STEP_R,
             key="bt_breakeven_buffer_r",
             format="%.2f R",
             on_change=persist_current_session_state,
-            disabled=not (dual_target and dual_target_breakeven),
+            disabled=not ((dual_target and dual_target_breakeven) or time_breakeven_enabled),
             help=(
-                "R multiple added above entry when the stop moves to breakeven. "
+                "R multiple added above entry when the stop moves to breakeven (shared by "
+                "dual-target break-even and time-based break-even). "
                 "The backtest converts this to points from each trade's stop distance. "
-                "The maximum is the first target at R/2."
+                "The maximum is the first target (T1)."
             ),
         )
     return (
@@ -93,21 +134,33 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]
         rr,
         max_stop_loss_points,
         dual_target,
+        dual_target_t1_r,
         dual_target_breakeven,
         breakeven_buffer_r,
+        time_breakeven_enabled,
+        time_breakeven_minutes,
     )
 
 
-def breakeven_buffer_max_r(rr: float) -> float:
-    return max(0.0, float(rr) / 2.0)
+def breakeven_buffer_max_r(t1_r: float) -> float:
+    return max(0.0, float(t1_r))
 
 
-def _clamp_breakeven_buffer_r(rr: float) -> float:
-    max_buffer_r = breakeven_buffer_max_r(rr)
+def _clamp_breakeven_buffer_r(t1_r: float) -> float:
+    max_buffer_r = breakeven_buffer_max_r(t1_r)
     current = float(st.session_state.get("bt_breakeven_buffer_r", 0.0) or 0.0)
     clamped = min(max(current, 0.0), max_buffer_r)
     if current != clamped:
         st.session_state["bt_breakeven_buffer_r"] = clamped
+    return clamped
+
+
+def _clamp_t1_r(rr: float) -> float:
+    default = float(rr) / 2.0
+    current = float(st.session_state.get("bt_dual_target_t1_r", default) or default)
+    clamped = min(max(current, 0.5), float(rr))
+    if current != clamped:
+        st.session_state["bt_dual_target_t1_r"] = clamped
     return clamped
 
 
