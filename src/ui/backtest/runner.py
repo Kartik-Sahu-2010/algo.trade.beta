@@ -106,7 +106,7 @@ def _build_strategy_config(values: BacktestFormValues, instrument_token: int) ->
             max_stop_loss_points=float(values.max_stop_loss_points),
             dual_target=bool(values.dual_target),
             dual_target_breakeven=bool(values.dual_target_breakeven),
-            breakeven_buffer_points=float(values.breakeven_buffer_points),
+            breakeven_buffer_r=float(values.breakeven_buffer_r),
             wait_minutes_after_open=int(values.wait_min),
             force_exit_hour=int(values.force_exit_h),
             force_exit_minute=int(values.force_exit_m),

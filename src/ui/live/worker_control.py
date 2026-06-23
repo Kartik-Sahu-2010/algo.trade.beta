@@ -63,6 +63,8 @@ def worker_config_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
             "max_capital": common.max_capital,
             "fill_policy": common.fill_policy,
             "dual_target": getattr(common, "dual_target", False),
+            "dual_target_breakeven": getattr(common, "dual_target_breakeven", False),
+            "breakeven_buffer_r": getattr(common, "breakeven_buffer_r", 0.0),
             "data_source": common.data_source,
             "csv_path": common.csv_path,
         },

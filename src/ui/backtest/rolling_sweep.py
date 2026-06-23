@@ -67,7 +67,7 @@ def rolling_signature(values: BacktestFormValues, offset_count: int) -> tuple:
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
         values.fill_policy, values.strategy_key, bool(values.dual_target),
-        bool(values.dual_target_breakeven), float(values.breakeven_buffer_points),
+        bool(values.dual_target_breakeven), float(values.breakeven_buffer_r),
     )
 
 

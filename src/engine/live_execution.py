@@ -525,7 +525,13 @@ class LiveSignalExecutor:
                 self.active_trade = None
             self._persist_trade_state(trade)
 
-            event_type = "TARGET_HIT" if resolved_exit_reason == ExitReason.TARGET else "STOP_HIT"
+            event_type = (
+                "TARGET_HIT"
+                if resolved_exit_reason == ExitReason.TARGET
+                else "BREAKEVEN_HIT"
+                if resolved_exit_reason == ExitReason.BREAKEVEN
+                else "STOP_HIT"
+            )
             self.audit.log_trade(self._trade_row(trade, token, event_type, f"{resolved_exit_reason.value} reached", result.tick, exit_order=exit_order))
             logger.info(
                 "Live trade closed session_id={} trade_id={} symbol={} exit_reason={} exit_price={} pnl={} exit_order_id={}",
@@ -870,15 +876,81 @@ class LiveSignalExecutor:
             "Live partial booked session_id={} trade_id={} symbol={} qty={} price={} pnl={} order_id={}",
             self.session_id, trade.trade_id, trade.symbol, scale_qty, fill_price, pnl, fill.order_id,
         )
-        self._reduce_gtt_after_partial(trade, token, tick)
+        self._apply_breakeven_after_partial(trade, token, tick)
+        if trade.is_open:
+            self._reduce_gtt_after_partial(trade, token, tick)
         self.audit.log_trade(self._trade_row(trade, token, "PARTIAL_BOOKED", f"Scale-out first lot booked at {fill_price:.2f}", tick, exit_order=fill))
         self._persist_trade_state(trade)
         return True
 
+    def _apply_breakeven_after_partial(self, trade: Trade, token: int, tick: Optional[MarketTick]) -> None:
+        """Move the runner lot's stop to break-even after the first lot books."""
+        if not trade.metadata.get("breakeven_on_partial") or trade.metadata.get("breakeven_applied"):
+            return
+
+        original_stop = float(trade.stop_loss)
+        buffer_r = float(trade.metadata.get("breakeven_buffer_r", 0.0) or 0.0)
+        risk = abs(float(trade.entry_price) - original_stop)
+        buffer_points = buffer_r * risk
+        target_t1 = float(trade.metadata["scale_out_target"])
+        if trade.side == Side.BUY:
+            be_stop = min(float(trade.entry_price) + buffer_points, target_t1)
+        else:
+            be_stop = max(float(trade.entry_price) - buffer_points, target_t1)
+        be_stop = round_to_tick(be_stop, self.tick_size, "nearest")
+
+        trade.metadata["original_stop_loss"] = original_stop
+        trade.stop_loss = be_stop
+        trade.metadata["breakeven_applied"] = True
+        trade.metadata["breakeven_stop"] = be_stop
+
+        stop_order_id = str(trade.metadata.get("stop_order_id", ""))
+        if stop_order_id and not self.live_config.software_exit_only and self.live_config.place_protective_stop:
+            cancelled = self._cancel_order_verified(trade, stop_order_id, "STOP", token)
+            if cancelled is not None and cancelled.is_success:
+                exit_price = cancelled.average_price or cancelled.price or cancelled.trigger_price or original_stop
+                self._close_blended(trade, exit_price, self._now(), ExitReason.STOP_LOSS, TradeStatus.CLOSED)
+                if self.active_trade and self.active_trade.trade_id == trade.trade_id:
+                    self.active_trade = None
+                self.audit.log_trade(
+                    self._trade_row(
+                        trade,
+                        token,
+                        "STOP_FILLED_DURING_BREAKEVEN_MOVE",
+                        "Protective stop filled while moving runner stop to break-even",
+                        tick,
+                        exit_order=cancelled,
+                    )
+                )
+                self._persist_trade_state(trade)
+                return
+            if cancelled is None:
+                self._log_failure(
+                    component="ORDER_MANAGER",
+                    reason="Could not verify protective stop cancellation before break-even replacement",
+                    exc=RuntimeError("Protective stop cancellation was not verified"),
+                    recovery_action="Check Kite order book before placing any manual order; avoid duplicate stop sell",
+                    severity="CRITICAL",
+                )
+                return
+            new_stop = self._place_stop_order(trade, token)
+            trade.metadata["stop_order_id"] = new_stop.order_id if new_stop else ""
+
+        self.audit.log_trade(
+            self._trade_row(
+                trade,
+                token,
+                "STOP_MOVED_BREAKEVEN",
+                f"Stop moved to break-even {be_stop:.2f} after scale-out",
+                tick,
+            )
+        )
+        self._persist_trade_state(trade)
+
     def _exit_reason_for_tick(self, trade: Trade, tick: MarketTick) -> ExitReason:
         if tick.last_price >= trade.target:
             return ExitReason.TARGET
-        return ExitReason.STOP_LOSS
+        return ExitReason.BREAKEVEN if trade.metadata.get("breakeven_applied") else ExitReason.STOP_LOSS
 
     def _exit_reference_price(self, trade: Trade, reason: ExitReason, tick: MarketTick) -> float:
         if reason == ExitReason.TARGET:
@@ -899,14 +971,14 @@ class LiveSignalExecutor:
         """A software stop escalates from LIMIT to MARKET once it has retried the
         fixed stop-limit ``stop_limit_retries_before_market`` times without filling
         (a gap-down leaves the limit unfillable). Only applies to software stops."""
-        if reason != ExitReason.STOP_LOSS or not self.live_config.software_exit_only:
+        if reason not in {ExitReason.STOP_LOSS, ExitReason.BREAKEVEN} or not self.live_config.software_exit_only:
             return False
         attempts = int(trade.metadata.get("stop_limit_attempts", 0))
         return attempts >= self.live_config.stop_limit_retries_before_market
 
     def _resolved_exit_reason(self, trade: Trade, requested_reason: ExitReason, exit_order: OrderSnapshot) -> ExitReason:
         target_order_id = str(trade.metadata.get("target_order_id", ""))
-        if requested_reason == ExitReason.STOP_LOSS and target_order_id and str(exit_order.order_id) == target_order_id:
+        if requested_reason in {ExitReason.STOP_LOSS, ExitReason.BREAKEVEN} and target_order_id and str(exit_order.order_id) == target_order_id:
             return ExitReason.TARGET
         return requested_reason
 
@@ -935,9 +1007,9 @@ class LiveSignalExecutor:
         """Double the order quantity and stamp scale-out metadata when dual-target is on.
 
         Mirrors the backtest ``_entry_with_scale_out``: two lots share one stop, the
-        first lot books at R/2 and the second rides to the full target. Live ignores
-        the breakeven add-on, so the stop never moves; only the open quantity shrinks
-        from two lots to one once the first lot is booked.
+        first lot books at R/2 and the second rides to the full target. When the
+        break-even add-on is enabled, the runner stop moves only after the first
+        lot is booked.
         """
         if not self._dual_target_enabled() or base_quantity <= 0:
             return signal, base_quantity
@@ -949,6 +1021,8 @@ class LiveSignalExecutor:
                 "scale_out_target": half_target,
                 "scale_out_qty": base_quantity,
                 "scale_out_done": False,
+                "breakeven_on_partial": bool(getattr(self.strategy_config, "dual_target_breakeven", False)),
+                "breakeven_buffer_r": float(getattr(self.strategy_config, "breakeven_buffer_r", 0.0) or 0.0),
             },
         )
         return scaled, base_quantity * 2
@@ -1206,7 +1280,7 @@ class LiveSignalExecutor:
             exchange=self.strategy_config.exchange,
             side=Side.SELL,
             order_type=order_type,
-            quantity=trade.quantity,
+            quantity=self._open_quantity(trade),
             product=self.live_config.order_product,
             variety=self.live_config.order_variety,
             validity=self.live_config.order_validity,
@@ -1232,7 +1306,8 @@ class LiveSignalExecutor:
         instrument_token: int,
     ) -> Optional[OrderSnapshot]:
         context = self._trade_order_context(trade, instrument_token)
-        if reason == ExitReason.STOP_LOSS and not order_id:
+        protective_exit = reason in {ExitReason.STOP_LOSS, ExitReason.BREAKEVEN}
+        if protective_exit and not order_id:
             gtt_fill = self._completed_gtt_stop_order(trade)
             if gtt_fill is not None:
                 self.audit.log_order(self._order_row("GTT_STOP", gtt_fill, "GTT stop backup already completed; reusing broker fill", context=context))
@@ -1289,7 +1364,7 @@ class LiveSignalExecutor:
         escalate_stop_to_market = self._stop_exit_should_escalate_to_market(trade, reason)
         stop_limit_exit = (
             self.live_config.software_exit_only
-            and reason == ExitReason.STOP_LOSS
+            and protective_exit
             and not escalate_stop_to_market
         )
         request = OrderRequest(
@@ -1379,16 +1454,14 @@ class LiveSignalExecutor:
             )
             return
         remaining = self._open_quantity(trade)
-        stop_limit = self._software_stop_exit_price(trade)
         orders = [
             {
                 "exchange": self.strategy_config.exchange,
                 "tradingsymbol": trade.symbol,
                 "transaction_type": Side.SELL.value,
                 "quantity": remaining,
-                "order_type": "LIMIT",
+                "order_type": "MARKET",
                 "product": self.live_config.order_product,
-                "price": stop_limit,
             }
         ]
         try:
@@ -1413,7 +1486,16 @@ class LiveSignalExecutor:
             self.audit.log_order(self._gtt_order_row(trade, instrument_token, trigger_id, "MODIFY_FAILED", f"GTT reduce-modify failed: {exc}", live_tick))
             return
         trade.metadata["gtt_stop_trigger_id"] = modified_id
-        self._state.record(state_key, {"trigger_id": modified_id, "quantity": remaining, "limit_price": stop_limit, "deleted": False})
+        self._state.record(
+            state_key,
+            {
+                "trigger_id": modified_id,
+                "quantity": remaining,
+                "trigger_price": trade.stop_loss,
+                "order_type": "MARKET",
+                "deleted": False,
+            },
+        )
         self.audit.log_order(self._gtt_order_row(trade, instrument_token, modified_id, "MODIFIED", f"GTT stop reduced to {remaining} lot after scale-out", live_tick))
         self.audit.log_trade(self._trade_row(trade, instrument_token, "GTT_STOP_MODIFIED", f"GTT stop reduced to {remaining} lot after scale-out", live_tick))
 
@@ -1440,16 +1522,14 @@ class LiveSignalExecutor:
             )
             return existing_trigger_id
 
-        stop_limit = self._software_stop_exit_price(trade)
         orders = [
             {
                 "exchange": self.strategy_config.exchange,
                 "tradingsymbol": trade.symbol,
                 "transaction_type": Side.SELL.value,
                 "quantity": gtt_quantity,
-                "order_type": "LIMIT",
+                "order_type": "MARKET",
                 "product": self.live_config.order_product,
-                "price": stop_limit,
             }
         ]
         try:
@@ -1482,7 +1562,7 @@ class LiveSignalExecutor:
                 "symbol": trade.symbol,
                 "exchange": self.strategy_config.exchange,
                 "trigger_price": trade.stop_loss,
-                "limit_price": stop_limit,
+                "order_type": "MARKET",
                 "quantity": gtt_quantity,
                 "deleted": False,
             },
@@ -1549,12 +1629,12 @@ class LiveSignalExecutor:
                 status="PENDING",
                 symbol=trade.symbol,
                 exchange=self.strategy_config.exchange,
-                order_type="LIMIT",
+                order_type=str(order.get("order_type") or "MARKET"),
                 side=Side.SELL.value,
                 quantity=trade.quantity,
                 filled_quantity=0,
                 pending_quantity=trade.quantity,
-                price=float(order.get("price") or self._software_stop_exit_price(trade)),
+                price=float(order.get("price") or 0.0),
                 average_price=0.0,
                 raw=dict(order),
             )
@@ -1620,7 +1700,7 @@ class LiveSignalExecutor:
     def _cancel_opposite_exit_order(self, trade: Trade, exit_reason: ExitReason, instrument_token: int) -> None:
         if exit_reason == ExitReason.TARGET:
             opposites = [(str(trade.metadata.get("stop_order_id", "")), "STOP")]
-        elif exit_reason == ExitReason.STOP_LOSS:
+        elif exit_reason in {ExitReason.STOP_LOSS, ExitReason.BREAKEVEN}:
             # A stop cancels both resting target legs (T1 at R/2 and T2 at full); for a
             # single-target trade only target_order_id is set.
             opposites = [

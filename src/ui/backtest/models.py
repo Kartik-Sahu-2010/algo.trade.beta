@@ -35,7 +35,7 @@ class BacktestFormValues:
     max_stop_loss_points: float = 0.0
     dual_target: bool = False
     dual_target_breakeven: bool = False
-    breakeven_buffer_points: float = 0.0
+    breakeven_buffer_r: float = 0.0
     run_requested: bool = False
 
 

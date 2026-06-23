@@ -280,6 +280,8 @@ def _strategy_config_for_instrument(
         max_quantity=max(1, int(common.get("effective_qty") or common.get("qty") or 1))
         * (2 if bool(common.get("dual_target", False)) else 1),
         dual_target=bool(common.get("dual_target", False)),
+        dual_target_breakeven=bool(common.get("dual_target_breakeven", False)),
+        breakeven_buffer_r=float(common.get("breakeven_buffer_r", 0.0)),
     )
 
 
@@ -335,7 +337,7 @@ def _live_execution_config(config: dict[str, Any]) -> LiveExecutionConfig:
         exit_retry_delay_seconds=float(execution.get("exit_retry_delay_seconds", 0.25)),
         tick_buffer_points=float(execution.get("tick_buffer_points", 0.0)),
         software_stop_buffer_points=-abs(raw_software_stop_buffer),
-        stop_limit_retries_before_market=int(execution.get("stop_limit_retries_before_market", 2)),
+        stop_limit_retries_before_market=int(execution.get("stop_limit_retries_before_market", 0)),
         max_tick_age_seconds=float(execution.get("max_tick_age_seconds", 2.0)),
         audit_log_dir=str(execution.get("audit_log_dir", "logs/live")),
         market_protection_percent=float(execution.get("market_protection_percent", 2.0)),

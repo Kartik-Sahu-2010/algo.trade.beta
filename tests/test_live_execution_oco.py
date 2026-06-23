@@ -9,7 +9,7 @@ Invariants protected:
 - _exit_reason_for_tick: returns correct ExitReason for each ltp position.
 - _cancel_opposite_exit_order: cancels exactly the *other* side; ignores FORCE_EXIT.
 - _cancel_target_before_software_stop: four-state return matrix; CRITICAL on exception.
-- _resolve_exit_order: places LIMIT for STOP_LOSS, MARKET for TARGET in software mode.
+- _resolve_exit_order: places MARKET for STOP_LOSS by default; the legacy LIMIT path remains when retries > 0.
 - GTT lifecycle: deleted before exit; persisted deleted=True skips broker call.
 - _cancel_order_verified: surfaces fill that raced the cancel; logs CRITICAL.
 """
@@ -574,10 +574,10 @@ class TestCancelTargetBeforeSoftwareStop:
 # ---------------------------------------------------------------------------
 
 class TestStopExitOrderType:
-    # G-39: software_exit_only=True, reason=STOP_LOSS → LIMIT order placed at stop+buffer
+    # G-39: software_exit_only=True, reason=STOP_LOSS, retries>0 → LIMIT order placed at stop+buffer
     def test_software_stop_exit_places_limit_order(self, tmp_path):
         executor, tick_store, client, _ = _make_executor(
-            tmp_path, buffer=-0.25, software_exit_only=True
+            tmp_path, buffer=-0.25, software_exit_only=True, stop_limit_retries_before_market=1
         )
         signal = Signal(
             timestamp=_ts(),
@@ -660,10 +660,10 @@ class TestStopExitOrderType:
         assert entry.stop_order is not None
         assert entry.stop_order.order_type == "SL-M"
 
-    # G-42: software_exit_only=True, STOP_LOSS, buffer=-0.25 → verify exact limit price in placed order
+    # G-42: software_exit_only=True, STOP_LOSS, retries>0, buffer=-0.25 → verify exact limit price in placed order
     def test_stop_exit_limit_price_exact_with_buffer(self, tmp_path):
         executor, tick_store, client, _ = _make_executor(
-            tmp_path, buffer=-0.25, software_exit_only=True, tick_size=0.05
+            tmp_path, buffer=-0.25, software_exit_only=True, tick_size=0.05, stop_limit_retries_before_market=1
         )
         signal = Signal(
             timestamp=_ts(),

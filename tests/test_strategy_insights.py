@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from src.ui.backtest.strategy_insights import build_strike_basket, summarize_insight_trades
+from src.core.enums import FillPolicy, TradingMode
+from src.strategies.registry import DEFAULT_STRATEGY_KEY
+from src.ui.backtest.strategy_insights import _strategy_config, build_strike_basket, summarize_insight_trades
 
 
 def test_build_strike_basket_four_below_and_above_center() -> None:
@@ -66,3 +69,31 @@ def test_summarize_insight_trades_uses_points_and_net_pnl() -> None:
     assert row["Total Trade"] == 2
     assert row["Winning Trade"] == 1
     assert row["Total Net P&L"] < 750.0
+
+
+def test_strategy_insight_config_uses_sidebar_rr_and_dual_target_break_even() -> None:
+    values = SimpleNamespace(
+        strategy_key=DEFAULT_STRATEGY_KEY,
+        timeframe="5minute",
+        from_date=date(2026, 6, 1),
+        to_date=date(2026, 6, 10),
+        rr=3.5,
+        force_exit_h=15,
+        force_exit_m=10,
+        effective_qty=75,
+        max_trades=2,
+        max_daily_loss=10000.0,
+        max_capital=200000.0,
+        fill_policy=FillPolicy.CONSERVATIVE.value,
+        dual_target=True,
+        dual_target_breakeven=True,
+        breakeven_buffer_r=1.25,
+    )
+
+    config = _strategy_config(values, 12345, "NIFTY 23500 CE", 9, 21)
+
+    assert config.mode == TradingMode.BACKTEST
+    assert config.risk_reward == pytest.approx(3.5)
+    assert config.dual_target is True
+    assert config.dual_target_breakeven is True
+    assert config.breakeven_buffer_r == pytest.approx(1.25)

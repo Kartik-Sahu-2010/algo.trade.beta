@@ -21,7 +21,6 @@ from src.ui.components.metrics_cards import estimate_trade_costs
 
 
 INSIGHT_EMA_PROFILES: tuple[tuple[int, int], ...] = ((9, 21), (18, 40))
-INSIGHT_RISK_REWARD = 3.0
 INSIGHT_WAIT_MINUTES = 45
 INSIGHT_STRIKES_EACH_SIDE = 4
 
@@ -72,7 +71,7 @@ def render_strategy_insight_tab(values: BacktestFormValues) -> None:
         )
     with profile_col:
         st.caption(
-            "RR 1:3 | wait after open 45 min | both CE/PE | "
+            f"RR 1:{values.rr:g} | wait after open 45 min | both CE/PE | "
             "four strikes below and above the current market strike"
         )
 
@@ -103,6 +102,10 @@ def strategy_insight_signature(values: BacktestFormValues) -> tuple[object, ...]
         float(values.max_daily_loss),
         float(values.max_capital),
         values.fill_policy,
+        float(values.rr),
+        bool(values.dual_target),
+        bool(values.dual_target_breakeven),
+        float(values.breakeven_buffer_r),
         int(values.force_exit_h),
         int(values.force_exit_m),
     )
@@ -409,7 +412,7 @@ def _strategy_config(
         to_date=values.to_date,
         fast_ema_length=fast_ema,
         slow_ema_length=slow_ema,
-        risk_reward=INSIGHT_RISK_REWARD,
+        risk_reward=float(values.rr),
         wait_minutes_after_open=INSIGHT_WAIT_MINUTES,
         force_exit_hour=int(values.force_exit_h),
         force_exit_minute=int(values.force_exit_m),
@@ -420,6 +423,9 @@ def _strategy_config(
         max_capital_per_trade=float(values.max_capital),
         fill_policy=FillPolicy(values.fill_policy),
         mode=TradingMode.BACKTEST,
+        dual_target=bool(values.dual_target),
+        dual_target_breakeven=bool(values.dual_target_breakeven),
+        breakeven_buffer_r=float(values.breakeven_buffer_r),
     )
 
 

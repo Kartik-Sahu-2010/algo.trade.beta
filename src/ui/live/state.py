@@ -83,6 +83,8 @@ def init_live_form_defaults() -> None:
     set_default("live_rr", saved.get("rr"), 4.0, float)
     set_default("live_max_stop_loss_points", saved.get("max_stop_loss_points"), 0.0, float)
     set_default("live_dual_target", saved.get("dual_target"), False, bool)
+    set_default("live_dual_target_breakeven", saved.get("dual_target_breakeven"), False, bool)
+    set_default("live_breakeven_buffer_r", saved.get("breakeven_buffer_r"), 0.0, float)
     set_default("live_from_date", saved.get("from_date"), date.today() - timedelta(days=6), lambda value: _date_from_saved(value, date.today() - timedelta(days=6)))
     set_default("live_to_date", saved.get("to_date"), date.today(), lambda value: _date_from_saved(value, date.today()))
     set_default("live_wait_min", saved.get("wait_min"), 50, int)
@@ -162,6 +164,8 @@ def live_state_values() -> dict[str, object]:
         "rr": float(st.session_state.get("live_rr", 4.0) or 4.0),
         "max_stop_loss_points": float(st.session_state.get("live_max_stop_loss_points", 0.0) or 0.0),
         "dual_target": bool(st.session_state.get("live_dual_target", False)),
+        "dual_target_breakeven": bool(st.session_state.get("live_dual_target_breakeven", False)),
+        "breakeven_buffer_r": float(st.session_state.get("live_breakeven_buffer_r", 0.0) or 0.0),
         "from_date": str(st.session_state.get("live_from_date", date.today() - timedelta(days=6))),
         "to_date": str(st.session_state.get("live_to_date", date.today())),
         "wait_min": int(st.session_state.get("live_wait_min", 50) or 50),
@@ -186,7 +190,7 @@ def live_state_values() -> dict[str, object]:
         "entry_order_timeout_seconds": float(st.session_state.get("live_entry_order_timeout_seconds", 5.0) or 5.0),
         "exit_timeout_seconds": float(st.session_state.get("live_exit_timeout_seconds", 2.0) or 2.0),
         "exit_retry_delay_seconds": float(st.session_state.get("live_exit_retry_delay_seconds", 0.25) or 0.25),
-        "stop_limit_retries_before_market": int(st.session_state.get("live_stop_limit_retries_before_market", 2) or 2),
+        "stop_limit_retries_before_market": int(st.session_state.get("live_stop_limit_retries_before_market", 0) or 0),
         "stop_loss_market_exit": bool(st.session_state.get("live_stop_loss_market_exit", True)),
         "tick_buffer_points": float(st.session_state.get("live_tick_buffer_points", 0.0) or 0.0),
         "software_stop_buffer_points": software_stop_buffer,

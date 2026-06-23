@@ -170,10 +170,23 @@ class BacktestEngine:
                 "scale_out_qty": lot,
                 "scale_out_done": False,
                 "breakeven_on_partial": bool(self.cfg.dual_target_breakeven),
-                "breakeven_buffer": float(self.cfg.breakeven_buffer_points),
+                "breakeven_buffer": self._breakeven_buffer_points(signal),
+                "breakeven_buffer_r": float(getattr(self.cfg, "breakeven_buffer_r", 0.0) or 0.0),
             },
         )
         return scaled_signal, lot * 2
+
+    def _breakeven_buffer_points(self, signal) -> float:
+        buffer_r = float(getattr(self.cfg, "breakeven_buffer_r", 0.0) or 0.0)
+        if buffer_r <= 0:
+            return float(getattr(self.cfg, "breakeven_buffer_points", 0.0) or 0.0)
+
+        risk = float(signal.metadata.get("risk") or signal.risk or 0.0)
+        if risk <= 0:
+            return 0.0
+
+        max_buffer_r = max(0.0, float(self.cfg.risk_reward) / 2.0)
+        return min(buffer_r, max_buffer_r) * risk
 
     def _prepare_dataframe(self, raw: pd.DataFrame) -> pd.DataFrame:
         df = raw.copy()

@@ -262,6 +262,22 @@ class TestBacktestEngine:
         # First lot +14, second lot +2 (exit 111 vs entry 109) → total 16.
         assert float(row["pnl"]) == pytest.approx(16.0)
 
+    def test_dual_target_breakeven_buffer_r_converts_from_trade_risk(self):
+        """R-based breakeven buffer is converted to points from each signal's risk."""
+        base = _make_scenario_df()
+        extra = [
+            {"timestamp": _ts("2025-01-02", "09:30"), "open": 110, "high": 124, "low": 120, "close": 122, "ema3": 103.0, "ema5": 92.0, "volume": 1000},
+            {"timestamp": _ts("2025-01-02", "09:35"), "open": 120, "high": 117, "low": 115, "close": 116, "ema3": 104.0, "ema5": 93.0, "volume": 1000},
+        ]
+        df = pd.concat([base, pd.DataFrame(extra)], ignore_index=True)
+        cfg = _cfg(dual_target=True, dual_target_breakeven=True, breakeven_buffer_r=0.5)
+        result = BacktestEngine(DailyResetEMAPullbackStrategy(cfg), cfg).run(df)
+
+        row = result.trades.iloc[0]
+        assert float(row["breakeven_stop"]) == pytest.approx(116.0)   # entry 109 + 0.5R (7 points)
+        assert row["exit_reason"] == ExitReason.BREAKEVEN.value
+        assert float(row["pnl"]) == pytest.approx(21.0)               # +14 partial, +7 runner
+
     def test_dual_target_breakeven_stop_before_partial_is_stop_loss(self):
         """Breakeven on, but stop hit before R/2 → full 2-lot stop loss, BE never engages."""
         base = _make_scenario_df()

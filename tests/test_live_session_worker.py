@@ -5,7 +5,8 @@ from datetime import date, datetime
 import pandas as pd
 import pytz
 
-from scripts.run_live_session import _live_execution_config, _open_positions_for_subscriptions, _tick_timestamp, resolve_instruments
+from scripts.run_live_session import _live_execution_config, _open_positions_for_subscriptions, _strategy_config_for_instrument, _tick_timestamp, resolve_instruments
+from src.core.enums import TradingMode
 from src.engine.live_candles import HistoricalCandleReconciler, LiveInstrument, WebSocketCandleBuilder, build_candle_rows, candle_start_for_time, reconcile_interval_seconds
 from src.engine.live_models import MarketTick
 
@@ -128,6 +129,30 @@ def test_live_execution_config_defaults_market_protection_to_two_percent():
     assert live_config.software_exit_only is True
     assert live_config.place_gtt_stop_backup is False  # GTT stop backup now defaults OFF
     assert live_config.software_stop_buffer_points == -1.0
+    assert live_config.stop_limit_retries_before_market == 0
+
+
+def test_strategy_config_reads_dual_target_breakeven_from_common():
+    config = {
+        "common": {
+            "strategy_key": "daily_reset_ema_pullback",
+            "fast_ema": 9,
+            "slow_ema": 21,
+            "rr": 3.0,
+            "effective_qty": 75,
+            "dual_target": True,
+            "dual_target_breakeven": True,
+            "breakeven_buffer_r": 0.7,
+        }
+    }
+    instrument = LiveInstrument(111, "NIFTY26JUN25000CE", "NFO", "CE")
+
+    strategy_config = _strategy_config_for_instrument(config, instrument, TradingMode.PAPER)
+
+    assert strategy_config.dual_target is True
+    assert strategy_config.dual_target_breakeven is True
+    assert strategy_config.breakeven_buffer_r == 0.7
+    assert strategy_config.max_quantity == 150
 
 
 def test_live_execution_config_reads_market_protection_percent():

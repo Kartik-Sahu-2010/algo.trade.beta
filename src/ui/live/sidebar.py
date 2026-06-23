@@ -141,7 +141,16 @@ def _collect_common_values(
             on_change=persist_current_live_state,
         )
 
-    strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points, dual_target = _strategy_controls()
+    (
+        strategy_key,
+        fast_ema,
+        slow_ema,
+        rr,
+        max_stop_loss_points,
+        dual_target,
+        dual_target_breakeven,
+        breakeven_buffer_r,
+    ) = _strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         _session_execution_controls(asset_type, lot_size)
     )
@@ -162,6 +171,8 @@ def _collect_common_values(
         rr=rr,
         max_stop_loss_points=max_stop_loss_points,
         dual_target=dual_target,
+        dual_target_breakeven=dual_target_breakeven,
+        breakeven_buffer_r=breakeven_buffer_r,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,
@@ -266,7 +277,7 @@ def _timeframe_selectbox() -> str:
     )
 
 
-def _strategy_controls() -> tuple[str, int, int, float, float]:
+def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]:
     definitions = list_strategy_definitions()
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
@@ -313,10 +324,38 @@ def _strategy_controls() -> tuple[str, int, int, float, float]:
                 "Take each entry with two lots sharing one stop: the first lot exits at "
                 "half the selected R:R (R/2) and the runner lot rides to the full target. "
                 "Live rests two target limits (T1 at R/2, T2 at full) and books the first "
-                "lot as a partial. The break-even add-on is backtest-only and not applied live."
+                "lot as a partial."
             ),
         )
-    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points, dual_target
+        dual_target_breakeven = st.checkbox(
+            "Dual target break-even",
+            key="live_dual_target_breakeven",
+            on_change=persist_current_live_state,
+            disabled=not dual_target,
+            help=(
+                "When the first lot's R/2 target fills, move the remaining lot's stop "
+                "to entry plus the buffer below. Requires Dual target."
+            ),
+        )
+        be_max_r = round(float(rr) / 2.0, 2)
+        current_be_r = float(st.session_state.get("live_breakeven_buffer_r", 0.0) or 0.0)
+        if current_be_r > be_max_r:
+            st.session_state["live_breakeven_buffer_r"] = be_max_r
+        breakeven_buffer_r = st.slider(
+            "Break-even buffer (R, 0 = no buffer)",
+            min_value=0.0,
+            max_value=be_max_r,
+            step=0.1,
+            key="live_breakeven_buffer_r",
+            format="%.1f R",
+            on_change=persist_current_live_state,
+            disabled=not (dual_target and dual_target_breakeven),
+            help=(
+                "R multiple added above entry when the runner stop moves to break-even. "
+                "The live executor converts this using the actual filled entry and stop risk."
+            ),
+        )
+    return strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points, dual_target, dual_target_breakeven, breakeven_buffer_r
 
 
 def _ema_controls() -> tuple[int, int]:

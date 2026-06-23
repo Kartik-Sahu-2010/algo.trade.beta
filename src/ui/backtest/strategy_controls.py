@@ -6,6 +6,8 @@ import streamlit as st
 from src.strategies.registry import DEFAULT_STRATEGY_KEY, list_strategy_definitions
 from src.ui.backtest.state import persist_current_session_state
 
+BREAKEVEN_BUFFER_STEP_R = 0.05
+
 
 def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]:
     definitions = list_strategy_definitions()
@@ -68,17 +70,20 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]
                 "can only scratch or win. Requires Dual target."
             ),
         )
-        breakeven_buffer_points = st.slider(
-            "Break-even buffer (points, 0 = no buffer)",
+        _clamp_breakeven_buffer_r(rr)
+        breakeven_buffer_r = st.slider(
+            "Break-even buffer (R, 0 = no buffer)",
             min_value=0.0,
-            max_value=50.0,
-            step=0.5,
-            key="bt_breakeven_buffer_points",
+            max_value=breakeven_buffer_max_r(rr),
+            step=BREAKEVEN_BUFFER_STEP_R,
+            key="bt_breakeven_buffer_r",
+            format="%.2f R",
             on_change=persist_current_session_state,
             disabled=not (dual_target and dual_target_breakeven),
             help=(
-                "Points added above entry when the stop moves to breakeven. "
-                "0 = exact entry (pure breakeven, no buffer)."
+                "R multiple added above entry when the stop moves to breakeven. "
+                "The backtest converts this to points from each trade's stop distance. "
+                "The maximum is the first target at R/2."
             ),
         )
     return (
@@ -89,8 +94,21 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]
         max_stop_loss_points,
         dual_target,
         dual_target_breakeven,
-        breakeven_buffer_points,
+        breakeven_buffer_r,
     )
+
+
+def breakeven_buffer_max_r(rr: float) -> float:
+    return max(0.0, float(rr) / 2.0)
+
+
+def _clamp_breakeven_buffer_r(rr: float) -> float:
+    max_buffer_r = breakeven_buffer_max_r(rr)
+    current = float(st.session_state.get("bt_breakeven_buffer_r", 0.0) or 0.0)
+    clamped = min(max(current, 0.0), max_buffer_r)
+    if current != clamped:
+        st.session_state["bt_breakeven_buffer_r"] = clamped
+    return clamped
 
 
 def _ema_controls() -> tuple[int, int]:

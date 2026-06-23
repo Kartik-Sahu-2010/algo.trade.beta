@@ -10,9 +10,9 @@ import pytest
 import pytz
 
 from config.settings import LiveExecutionConfig, StrategyConfig
-from src.core.enums import Side, TradingMode
+from src.core.enums import ExitReason, Side, TradingMode, TradeStatus
 from src.core.exceptions import LiveTradingNotEnabledError
-from src.core.models import Signal
+from src.core.models import Signal, Trade
 from src.core.enums import SignalType
 from src.engine.fake_order_client import FakeLiveOrderClient
 from src.engine.live_audit import LiveCsvAuditLogger
@@ -486,7 +486,8 @@ class TestLiveSignalExecutor:
         gtt = order_client.gtts[result.trade.metadata["gtt_stop_trigger_id"]]
         assert gtt["condition"]["exchange"] == "NFO"
         assert gtt["condition"]["trigger_values"] == [145.0]
-        assert gtt["orders"][0]["price"] == pytest.approx(144.0)
+        assert gtt["orders"][0]["order_type"] == "MARKET"
+        assert "price" not in gtt["orders"][0]
         assert gtt["orders"][0]["product"] == "MIS"
         assert "target submitted" in result.reason
         assert "software stop" in result.reason
@@ -544,8 +545,8 @@ class TestLiveSignalExecutor:
         assert exit_result.status == "CLOSED"
         assert exit_result.reason == "STOP_LOSS"
         sell_requests = [request for request in order_client.requests if request.side == Side.SELL]
-        assert [request.order_type for request in sell_requests] == ["LIMIT", "LIMIT"]
-        assert sell_requests[-1].price == pytest.approx(144.0)
+        assert [request.order_type for request in sell_requests] == ["LIMIT", "MARKET"]
+        assert sell_requests[-1].price is None
         assert entry_result.trade.exit_price == pytest.approx(144.0)
         assert target_order_id in order_client.cancelled_order_ids
         assert gtt_trigger_id in order_client.deleted_gtt_ids
@@ -687,8 +688,8 @@ class TestLiveSignalExecutor:
 
         assert exit_result.status == "EXIT_PENDING"
         sell_requests = [request for request in order_client.requests if request.side == Side.SELL]
-        assert [request.order_type for request in sell_requests] == ["LIMIT", "LIMIT"]
-        assert sell_requests[-1].price == pytest.approx(144.0)
+        assert [request.order_type for request in sell_requests] == ["LIMIT", "MARKET"]
+        assert sell_requests[-1].price is None
         assert target_order_id in order_client.cancelled_order_ids
         assert str(exit_result.exit_order.order_id) in order_client.cancelled_order_ids
 
@@ -1313,11 +1314,11 @@ def test_entry_reprices_to_ceiling_and_fills_via_modify(tmp_path):
 #
 # Reference signal: entry 155, stop 145 (risk 10), target 185, R/2 = 170.
 # Dual-target takes two lots (75 each → 150), rests T1 @ 170 and T2 @ 185, and
-# books the first lot as a partial. Breakeven is intentionally NOT applied live.
+# books the first lot as a partial. Break-even can move the runner stop after T1 books.
 # --------------------------------------------------------------------------- #
-def _dual_executor(tmp_path, now=None):
+def _dual_executor(tmp_path, now=None, **strategy_kwargs):
     executor, tick_store, order_client, audit = _executor(tmp_path, now=now)
-    executor.strategy_config = _strategy_cfg(dual_target=True)
+    executor.strategy_config = _strategy_cfg(dual_target=True, **strategy_kwargs)
     executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
     return executor, tick_store, order_client, audit
 
@@ -1342,6 +1343,8 @@ def test_dual_target_entry_doubles_qty_and_rests_two_targets(tmp_path):
     # GTT stop backup covers both lots at entry.
     gtt = order_client.gtts[result.trade.metadata["gtt_stop_trigger_id"]]
     assert gtt["orders"][0]["quantity"] == 150
+    assert gtt["orders"][0]["order_type"] == "MARKET"
+    assert "price" not in gtt["orders"][0]
 
 
 def test_dual_target_books_partial_and_reduces_gtt_to_one_lot(tmp_path):
@@ -1363,13 +1366,138 @@ def test_dual_target_books_partial_and_reduces_gtt_to_one_lot(tmp_path):
     assert trade.metadata["partial_exit_price"] == pytest.approx(170.0)
     assert trade.metadata["partial_pnl"] == pytest.approx((170.0 - trade.entry_price) * 75)
     assert executor._open_quantity(trade) == 75
+    assert trade.stop_loss == pytest.approx(145.0)
+    assert trade.metadata.get("breakeven_applied") is not True
     # The two-lot GTT was modified in place (same trigger id, no delete/re-place) to one lot.
     assert first_gtt in order_client.modified_gtt_ids
     assert first_gtt not in order_client.deleted_gtt_ids
     assert str(trade.metadata["gtt_stop_trigger_id"]) == first_gtt
     gtt = order_client.gtts[first_gtt]
     assert gtt["orders"][0]["quantity"] == 75
+    assert gtt["orders"][0]["order_type"] == "MARKET"
+    assert "price" not in gtt["orders"][0]
     assert gtt["condition"]["trigger_values"] == [trade.stop_loss]  # stop level preserved, only qty changed
+
+
+def test_dual_target_breakeven_moves_runner_stop_after_partial(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(
+        tmp_path,
+        dual_target_breakeven=True,
+        breakeven_buffer_r=0.5,
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    original_stop = trade.stop_loss
+    expected_stop = round_to_tick(trade.entry_price + 0.5 * (trade.entry_price - original_stop), executor.tick_size, "nearest")
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+
+    booked = executor._book_live_partial(
+        trade,
+        12345,
+        MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts()),
+    )
+
+    assert booked is True
+    assert trade.stop_loss == pytest.approx(expected_stop)
+    assert trade.metadata["breakeven_applied"] is True
+    assert trade.metadata["breakeven_stop"] == pytest.approx(expected_stop)
+    assert trade.metadata["original_stop_loss"] == pytest.approx(original_stop)
+
+
+def test_dual_target_breakeven_clamps_runner_stop_to_t1(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(
+        tmp_path,
+        dual_target_breakeven=True,
+        breakeven_buffer_r=10.0,
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+
+    executor._book_live_partial(
+        trade,
+        12345,
+        MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts()),
+    )
+
+    assert trade.stop_loss == pytest.approx(float(trade.metadata["scale_out_target"]))
+
+
+def test_dual_target_breakeven_reduces_gtt_and_moves_trigger_in_one_modify(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(
+        tmp_path,
+        dual_target_breakeven=True,
+        breakeven_buffer_r=0.5,
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    first_gtt = str(trade.metadata["gtt_stop_trigger_id"])
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+
+    executor._book_live_partial(
+        trade,
+        12345,
+        MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts()),
+    )
+
+    assert order_client.modified_gtt_ids == [first_gtt]
+    assert first_gtt not in order_client.deleted_gtt_ids
+    gtt = order_client.gtts[first_gtt]
+    assert gtt["condition"]["trigger_values"] == [trade.stop_loss]
+    assert gtt["orders"][0]["quantity"] == 75
+    assert gtt["orders"][0]["order_type"] == "MARKET"
+    assert "price" not in gtt["orders"][0]
+
+
+def test_dual_target_breakeven_off_leaves_runner_stop_unchanged(tmp_path):
+    executor, tick_store, order_client, _audit = _dual_executor(tmp_path, dual_target_breakeven=False, breakeven_buffer_r=0.5)
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+    entry = executor.execute_signal(_signal())
+    trade = entry.trade
+    original_stop = trade.stop_loss
+    order_client.complete_order(str(trade.metadata["target1_order_id"]), average_price=170.0)
+
+    executor._book_live_partial(
+        trade,
+        12345,
+        MarketTick(12345, "NIFTY26JUN25000CE", last_price=170.0, best_bid=170.0, timestamp=_ts()),
+    )
+
+    assert trade.stop_loss == pytest.approx(original_stop)
+    assert trade.metadata.get("breakeven_applied") is not True
+
+
+def test_sell_side_breakeven_moves_stop_down_from_entry(tmp_path):
+    executor, _tick_store, _order_client, _audit = _executor(tmp_path)
+    trade = Trade(
+        symbol="TEST",
+        side=Side.SELL,
+        entry_price=100.0,
+        quantity=2,
+        stop_loss=110.0,
+        target=70.0,
+        status=TradeStatus.OPEN,
+        metadata={
+            "scale_out_target": 85.0,
+            "scale_out_qty": 1,
+            "scale_out_done": True,
+            "breakeven_on_partial": True,
+            "breakeven_buffer_r": 0.25,
+        },
+    )
+
+    executor._apply_breakeven_after_partial(
+        trade,
+        12345,
+        MarketTick(12345, "TEST", last_price=85.0, best_bid=85.0, timestamp=_ts()),
+    )
+
+    assert trade.stop_loss == pytest.approx(97.5)
+    assert trade.metadata["original_stop_loss"] == pytest.approx(110.0)
+    assert trade.metadata["breakeven_applied"] is True
 
 
 def test_dual_target_gap_through_both_books_partial_then_closes_runner(tmp_path):

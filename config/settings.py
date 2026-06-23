@@ -108,17 +108,26 @@ class StrategyConfig(BaseSettings):
         default=False,
         description=(
             "Dual-target add-on (backtest only). When the first lot's R/2 target fills, "
-            "move the remaining lot's stop to entry + breakeven_buffer_points. The "
+            "move the remaining lot's stop to entry plus the configured breakeven buffer. The "
             "original stop is retained as the risk basis; only the remaining lot's exit "
             "check uses the breakeven stop. No effect unless dual_target is on."
+        ),
+    )
+    breakeven_buffer_r: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "R multiple added above entry (BUY) when dual_target_breakeven moves the stop "
+            "to breakeven. The backtest converts this per signal using the trade's stop "
+            "distance and caps it at risk_reward / 2. 0 = exact entry."
         ),
     )
     breakeven_buffer_points: float = Field(
         default=0.0,
         ge=0,
         description=(
-            "Points added above entry (BUY) when dual_target_breakeven moves the stop "
-            "to breakeven. 0 = exact entry (no buffer)."
+            "Legacy absolute points added above entry (BUY) when dual_target_breakeven "
+            "moves the stop to breakeven. Used only when breakeven_buffer_r is 0."
         ),
     )
 
@@ -218,7 +227,7 @@ class LiveExecutionConfig(BaseSettings):
         ),
     )
     stop_limit_retries_before_market: int = Field(
-        default=2,
+        default=0,
         ge=0,
         le=20,
         description=(

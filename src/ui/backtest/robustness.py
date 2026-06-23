@@ -57,7 +57,7 @@ class SweepConfig:
     strategy_key: str
     dual_target: bool = False
     dual_target_breakeven: bool = False
-    breakeven_buffer_points: float = 0.0
+    breakeven_buffer_r: float = 0.0
 
 
 def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
@@ -68,7 +68,7 @@ def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
         values.force_exit_h, values.force_exit_m, values.effective_qty,
         values.max_trades, values.max_daily_loss, values.max_capital,
         values.fill_policy, values.strategy_key, bool(values.dual_target),
-        bool(values.dual_target_breakeven), float(values.breakeven_buffer_points),
+        bool(values.dual_target_breakeven), float(values.breakeven_buffer_r),
     )
 
 
@@ -170,7 +170,7 @@ def _sweep_config(values: BacktestFormValues, strike_count: int) -> SweepConfig:
         strategy_key=values.strategy_key,
         dual_target=bool(values.dual_target),
         dual_target_breakeven=bool(values.dual_target_breakeven),
-        breakeven_buffer_points=float(values.breakeven_buffer_points),
+        breakeven_buffer_r=float(values.breakeven_buffer_r),
     )
 
 
@@ -220,7 +220,7 @@ def _run_series_trades(
         mode=TradingMode.BACKTEST,
         dual_target=bool(use_dual),
         dual_target_breakeven=bool(cfg.dual_target_breakeven),
-        breakeven_buffer_points=float(cfg.breakeven_buffer_points),
+        breakeven_buffer_r=float(cfg.breakeven_buffer_r),
     )
     strategy = create_strategy(cfg.strategy_key, config)
     result = BacktestEngine(strategy, config).run(candles)
