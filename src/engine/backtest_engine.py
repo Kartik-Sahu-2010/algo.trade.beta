@@ -78,6 +78,7 @@ class BacktestEngine:
         # Pre-compute all indicators up-front (no future leakage — EMA uses only past data)
         df = self._prepare_dataframe(raw_df)
         slow_ema_col = f"ema{self.cfg.slow_ema_length}"
+        fast_ema_col = f"ema{self.cfg.fast_ema_length}"
 
         signal_rows = []
 
@@ -104,6 +105,7 @@ class BacktestEngine:
                     candle_close=float(row["close"]),
                     candle_timestamp=ts,
                     candle_slow_ema=float(row[slow_ema_col]) if slow_ema_col in row else None,
+                    candle_fast_ema=float(row[fast_ema_col]) if fast_ema_col in row else None,
                     is_force_exit=is_force_exit,
                 )
                 if closed:
@@ -165,9 +167,21 @@ class BacktestEngine:
             return signal, self.cfg.quantity
 
         lot = self.cfg.quantity
-        rr = float(self.cfg.risk_reward)
-        t1_fraction = (self._t1_r_multiple() / rr) if rr > 0 else 0.5
-        t1_target = signal.entry_price + t1_fraction * (signal.target - signal.entry_price)
+        if signal.target > signal.entry_price:
+            rr = float(self.cfg.risk_reward)
+            t1_fraction = (self._t1_r_multiple() / rr) if rr > 0 else 0.5
+            t1_target = signal.entry_price + t1_fraction * (signal.target - signal.entry_price)
+        else:
+            # Target-less strategy (e.g. EMA crossover): T1 is an R multiple of the hard-stop
+            # risk. A risk-reference-only stop (e.g. Max Stop = 0) is not a tradable basis, so
+            # there is nothing to scale against — skip scale-out and take a single lot.
+            risk_points = signal.entry_price - signal.stop_loss
+            no_real_stop = bool(signal.metadata.get("stop_loss_is_risk_reference"))
+            if risk_points <= 0 or no_real_stop:
+                if time_be_meta:
+                    signal = replace(signal, metadata={**signal.metadata, **time_be_meta})
+                return signal, self.cfg.quantity
+            t1_target = signal.entry_price + self._effective_t1_r_multiple(signal) * risk_points
         scaled_signal = replace(
             signal,
             metadata={
@@ -211,6 +225,17 @@ class BacktestEngine:
             return rr / 2.0
         return min(t1_r, rr)
 
+    def _effective_t1_r_multiple(self, signal) -> float:
+        """
+        T1 R multiple for the dual-target scale-out. RR strategies cap T1 at the full
+        target (Risk:Reward). Target-less strategies (e.g. EMA crossover) have no RR, so
+        T1 is the configured R multiple of the stop risk (default 1R).
+        """
+        if signal.target > signal.entry_price:
+            return self._t1_r_multiple()
+        t1_r = float(getattr(self.cfg, "dual_target_t1_r", 0.0) or 0.0)
+        return t1_r if t1_r > 0 else 1.0
+
     def _breakeven_buffer_points(self, signal) -> float:
         buffer_r = float(getattr(self.cfg, "breakeven_buffer_r", 0.0) or 0.0)
         if buffer_r <= 0:
@@ -220,7 +245,7 @@ class BacktestEngine:
         if risk <= 0:
             return 0.0
 
-        max_buffer_r = max(0.0, self._t1_r_multiple())
+        max_buffer_r = max(0.0, self._effective_t1_r_multiple(signal))
         return min(buffer_r, max_buffer_r) * risk
 
     def _prepare_dataframe(self, raw: pd.DataFrame) -> pd.DataFrame:

@@ -51,7 +51,11 @@ from src.engine.live_models import MarketTick
 from src.engine.live_order_client import KiteOrderClient
 from src.engine.live_strategy_runner import LiveInstrumentRuntime, LiveStrategyRunner
 from src.engine.risk_manager import RiskManager
-from src.strategies.registry import create_strategy
+from src.strategies.registry import (
+    DEFAULT_STRATEGY_KEY,
+    create_strategy,
+    get_strategy_definition,
+)
 
 logger = get_logger(__name__)
 
@@ -246,6 +250,23 @@ def _date_from_config(raw: Any, default: date) -> date:
     return date.fromisoformat(str(raw))
 
 
+def _live_strategy_key(common: dict[str, Any]) -> str:
+    """Resolve the strategy for a live/paper worker, refusing strategies that are not
+    wired for live execution (their exits are not honored by the tick monitor)."""
+    key = str(common.get("strategy_key", DEFAULT_STRATEGY_KEY))
+    try:
+        if get_strategy_definition(key).supports_live:
+            return key
+    except ValueError:
+        pass
+    logger.warning(
+        "Strategy '{}' is not enabled for live/paper trading; falling back to '{}'",
+        key,
+        DEFAULT_STRATEGY_KEY,
+    )
+    return DEFAULT_STRATEGY_KEY
+
+
 def _strategy_config_for_instrument(
     config: dict[str, Any],
     instrument: LiveInstrument,
@@ -253,14 +274,17 @@ def _strategy_config_for_instrument(
 ) -> StrategyConfig:
     common = config.get("common", {})
     return StrategyConfig(
-        strategy_key=str(common.get("strategy_key", "daily_reset_ema_pullback")),
+        strategy_key=_live_strategy_key(common),
         fast_ema_length=int(common.get("fast_ema", 20)),
         slow_ema_length=int(common.get("slow_ema", 50)),
         risk_reward=float(common.get("rr", 4.0)),
         max_stop_loss_points=float(common.get("max_stop_loss_points", 0.0)),
-        use_date_filter=True,
-        from_date=_date_from_config(common.get("from_date"), date.today()),
-        to_date=_date_from_config(common.get("to_date"), date.today()),
+        # A live worker only ever runs the current session, so the backtest date filter
+        # must never gate it: a stale persisted to_date would otherwise silently block all
+        # trades for the day. The session window + force-exit still bound the trading hours.
+        use_date_filter=False,
+        from_date=date.today(),
+        to_date=date.today(),
         session_start_hour=9,
         session_start_minute=15,
         wait_minutes_after_open=int(common.get("wait_min", 50)),

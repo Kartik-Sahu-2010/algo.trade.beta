@@ -88,6 +88,10 @@ class RiskManager:
             )
 
     def _check_stop_and_target(self, signal: Signal) -> None:
+        # Some strategies manage exits purely on a signal (e.g. an EMA crossover) and
+        # carry no fixed stop or target. They opt out of the level checks explicitly.
+        if signal.metadata.get("no_fixed_stop_target"):
+            return
         if signal.stop_loss <= 0 or signal.stop_loss != signal.stop_loss:
             raise RiskViolationError(
                 f"Stop loss is invalid: {signal.stop_loss}"
@@ -106,6 +110,8 @@ class RiskManager:
             )
 
     def _check_risk_positive(self, signal: Signal) -> None:
+        if signal.metadata.get("no_fixed_stop_target"):
+            return
         risk = signal.risk
         if risk <= 0:
             raise RiskViolationError(

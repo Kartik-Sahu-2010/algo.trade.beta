@@ -1878,6 +1878,17 @@ class LiveSignalExecutor:
         return None
 
     def _cancel_target_before_software_stop(self, trade: Trade, instrument_token: int) -> tuple[bool, Optional[OrderSnapshot]]:
+        # Dual-target: cancel T1 (scale-out) if it is still resting before placing a
+        # full-size SL. Without this, open T1 (65 qty) + new SL (130 qty) = 195 total
+        # sells vs 130 long → Kite sees a 65-qty net short and rejects with margin error.
+        t1_order_id = str(trade.metadata.get("target1_order_id", ""))
+        if t1_order_id:
+            t1_snap = self._get_order_snapshot(t1_order_id, "T1 status lookup before software stop")
+            if t1_snap is not None and t1_snap.is_success:
+                pass  # T1 already filled (partial booked); SL qty will be sized to remainder
+            elif t1_snap is None or not t1_snap.is_terminal:
+                self._cancel_order_verified(trade, t1_order_id, "TARGET1", instrument_token)
+
         target_order_id = str(trade.metadata.get("target_order_id", ""))
         if not target_order_id:
             return True, None

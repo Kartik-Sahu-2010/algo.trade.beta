@@ -7,6 +7,10 @@ from src.strategies.registry import DEFAULT_STRATEGY_KEY, list_strategy_definiti
 from src.ui.backtest.state import persist_current_session_state
 
 BREAKEVEN_BUFFER_STEP_R = 0.05
+# Upper bound for the T1 R-multiple when the strategy has no Risk:Reward target to cap it.
+T1_R_MAX = 10.0
+# Step granularity for the First Target (T1) slider (shared by backtest and live sidebars).
+T1_R_STEP = 0.25
 
 
 def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool, float, bool, float]:
@@ -25,15 +29,21 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool,
             on_change=persist_current_session_state,
         )
         st.caption(definition_by_key[strategy_key].details.summary)
+        uses_rr = definition_by_key[strategy_key].uses_risk_reward
         fast_ema, slow_ema = _ema_controls()
-        rr = st.slider(
-            "Risk : Reward",
-            min_value=1.0,
-            max_value=10.0,
-            step=0.5,
-            key="bt_rr",
-            on_change=persist_current_session_state,
-        )
+        if uses_rr:
+            rr = st.slider(
+                "Risk : Reward",
+                min_value=1.0,
+                max_value=10.0,
+                step=0.5,
+                key="bt_rr",
+                on_change=persist_current_session_state,
+            )
+        else:
+            # Risk:Reward does not apply to this strategy; keep the stored value (unused).
+            rr = float(st.session_state.get("bt_rr", 4.0) or 4.0)
+            st.caption("Risk : Reward does not apply — exit is the bearish crossover.")
         max_stop_loss_points = st.number_input(
             "Max Stop Loss (points, 0 = off)",
             min_value=0.0,
@@ -57,22 +67,36 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool,
                 "at the first-target R multiple (T1, default R/2) and the second lot "
                 "exits at the full target. Stays one trade (partial exit), so the trade "
                 "count is unchanged. Backtest only — paper/live execution ignores this."
+            )
+            if uses_rr
+            else (
+                "Take each entry with two lots: the first lot books at T1 (an R multiple "
+                "of the Max Stop) and the remaining lot runs until the bearish crossover. "
+                "Needs Max Stop Loss > 0. Stays one trade (partial exit). Backtest only."
             ),
         )
-        _clamp_t1_r(rr)
+        t1_cap = float(rr) if uses_rr else T1_R_MAX
+        t1_min, t1_step = 0.5, T1_R_STEP
+        _clamp_t1_r(t1_cap, min_value=t1_min, step=t1_step)
         dual_target_t1_r = st.slider(
             "First target (T1) — R multiple",
-            min_value=0.5,
-            max_value=float(rr),
-            step=0.5,
+            min_value=t1_min,
+            max_value=t1_cap,
+            step=t1_step,
             key="bt_dual_target_t1_r",
-            format="%.1f R",
+            format="%.2f R",
             on_change=persist_current_session_state,
             disabled=not dual_target,
             help=(
                 "Where the first lot (T1) books, as an R multiple. Default RR/2 reproduces "
                 "the legacy half-target. Must be below the full target (RR). The break-even "
                 "buffer below is capped at this level."
+            )
+            if uses_rr
+            else (
+                "Where the first lot (T1) books, as an R multiple of the Max Stop Loss "
+                "distance (e.g. Max Stop 10, T1 1.5 → first lot at entry + 15). The "
+                "remaining lot rides until the bearish crossover."
             ),
         )
         dual_target_breakeven = st.checkbox(
@@ -155,10 +179,13 @@ def _clamp_breakeven_buffer_r(t1_r: float) -> float:
     return clamped
 
 
-def _clamp_t1_r(rr: float) -> float:
-    default = float(rr) / 2.0
+def _clamp_t1_r(cap: float, *, min_value: float = 0.5, step: float = 0.5) -> float:
+    default = max(min_value, float(cap) / 2.0)
     current = float(st.session_state.get("bt_dual_target_t1_r", default) or default)
-    clamped = min(max(current, 0.5), float(rr))
+    # Snap to the slider's step grid (and clamp into range) so Streamlit accepts the
+    # persisted value when the step changes between strategies.
+    snapped = round((current - min_value) / step) * step + min_value
+    clamped = min(max(snapped, min_value), float(cap))
     if current != clamped:
         st.session_state["bt_dual_target_t1_r"] = clamped
     return clamped

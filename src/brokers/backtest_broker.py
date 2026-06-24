@@ -21,6 +21,7 @@ from src.core.models import Signal, Trade
 logger = get_logger(__name__)
 
 TARGET_OR_SLOW_EMA_CLOSE_EXIT = "TARGET_OR_SLOW_EMA_CLOSE"
+BEARISH_CROSSOVER_EXIT = "BEARISH_CROSSOVER"
 
 
 class BacktestBroker(Broker):
@@ -97,6 +98,7 @@ class BacktestBroker(Broker):
         candle_close: float,
         candle_timestamp,
         candle_slow_ema: Optional[float] = None,
+        candle_fast_ema: Optional[float] = None,
         is_force_exit: bool = False,
     ) -> bool:
         """
@@ -151,6 +153,27 @@ class BacktestBroker(Broker):
                 return True
             if partial_hit:
                 self._book_partial(trade, candle_timestamp)
+            return False
+
+        if exit_policy == BEARISH_CROSSOVER_EXIT:
+            # No full target: the trade (or the remaining lot after a T1 scale-out) exits
+            # when the trend flips (fast EMA crosses back to or below slow EMA), on the
+            # optional hard stop (Max Stop Loss), or on the force-exit safety above.
+            has_hard_stop = bool(trade.metadata.get("has_hard_stop"))
+            if has_hard_stop and sl_hit:
+                # CONSERVATIVE: the stop wins; no partial is booked.
+                self._finalize_exit(trade, stop_level, stop_reason, candle_timestamp)
+                return True
+            if partial_hit:
+                self._book_partial(trade, candle_timestamp)
+            bearish_crossover = (
+                candle_fast_ema is not None
+                and candle_slow_ema is not None
+                and candle_fast_ema <= candle_slow_ema
+            )
+            if bearish_crossover:
+                self._finalize_exit(trade, candle_close, ExitReason.TREND_INVALID, candle_timestamp)
+                return True
             return False
 
         if sl_hit and tgt_hit:

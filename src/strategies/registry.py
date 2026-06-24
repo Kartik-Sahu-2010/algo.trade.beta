@@ -21,6 +21,7 @@ from src.strategies.daily_reset_ema_pullback import DailyResetEMAPullbackStrateg
 from src.strategies.daily_reset_ema_pullback_close_exit import (
     DailyResetEMAPullbackCloseExitStrategy,
 )
+from src.strategies.ema_crossover_breakout import EMACrossoverBreakoutStrategy
 
 
 DEFAULT_STRATEGY_KEY = "daily_reset_ema_pullback"
@@ -57,6 +58,8 @@ class StrategyDefinition:
     name: str
     factory: Callable[[StrategyConfig], BaseStrategy]
     details: StrategyDetails
+    uses_risk_reward: bool = True
+    supports_live: bool = True
 
     def create(self, config: StrategyConfig) -> BaseStrategy:
         return self.factory(config)
@@ -384,6 +387,73 @@ register_strategy(
                 StrategyRuleDoc("Risk", "Entry price minus setup low"),
                 StrategyRuleDoc("Target", "Entry plus risk multiplied by Risk : Reward"),
                 StrategyRuleDoc("Exit", "Target hit or candle closes below slow EMA"),
+            ),
+        ),
+    )
+)
+
+
+register_strategy(
+    StrategyDefinition(
+        key="ema_crossover_breakout",
+        name="EMA Crossover Breakout",
+        factory=EMACrossoverBreakoutStrategy,
+        uses_risk_reward=False,
+        # Backtest-only: the bearish-crossover exit and T1 scale-out are not wired into
+        # the live tick monitor, so this strategy is hidden from live/paper trading.
+        supports_live=False,
+        details=StrategyDetails(
+            summary="Bullish EMA crossover confirmed by a breakout of the next candle's high.",
+            description=(
+                "Waits for the fast daily-reset EMA to cross above the slow daily-reset EMA, "
+                "remembers the high of the candle that forms immediately after the crossover, and "
+                "enters when a later candle closes above that reference high. Risk:Reward does not "
+                "apply: the stop comes from Max Stop Loss (0 = no stop) and the trade stays open "
+                "until a bearish crossover (fast EMA back at/below slow EMA) closes it, or the "
+                "intraday force-exit safety squares it off. With dual target on, the first lot books "
+                "at T1 (an R-multiple of the Max Stop) and the remaining lot rides until the crossover."
+            ),
+            indicator_notes=(
+                "Fast and slow EMAs reset at the first candle of each trading day.",
+                "Both EMAs start equal each morning; the day's first fast-over-slow cross arms a setup.",
+                "EMA values are calculated sequentially and never use future candles.",
+            ),
+            parameters=(
+                StrategyRuleDoc("Fast EMA", "Short-term daily-reset crossover line"),
+                StrategyRuleDoc("Slow EMA", "Long-term daily-reset crossover line"),
+                StrategyRuleDoc("Max Stop Loss", "Hard stop distance and risk basis (0 = no stop)"),
+                StrategyRuleDoc("First target (T1)", "Dual-target scale-out: R-multiple of the Max Stop"),
+                StrategyRuleDoc("Force Exit", "Closes open trades at or after the configured time"),
+            ),
+            entry_rules=_as_tuple(
+                [
+                    "Trading window is active and date filter allows the candle.",
+                    "Fast EMA crosses above slow EMA (bullish crossover).",
+                    "The candle immediately after the crossover sets the reference high.",
+                    "Entry triggers when a later candle closes above the reference high.",
+                    "No open position exists when the signal is generated.",
+                ]
+            ),
+            reset_rules=_as_tuple(
+                [
+                    "New trading day starts.",
+                    "Fast EMA falls back to or below slow EMA (bearish crossover) before entry.",
+                    "Candle is outside the allowed trading window.",
+                    "An open position already exists.",
+                ]
+            ),
+            states=(
+                StrategyStateDoc("IDLE", "Waiting for a bullish EMA crossover", "#6c757d"),
+                StrategyStateDoc("READY FOR PULLBACK", "Crossover detected; capturing the next candle's high", "#0d6efd"),
+                StrategyStateDoc("SETUP ACTIVE", "Reference high captured; waiting for a close above it", "#fd7e14"),
+                StrategyStateDoc("BUY SIGNAL", "Close breaks the reference high on a later candle", "#28a745"),
+            ),
+            trade_rules=(
+                StrategyRuleDoc("Entry", "Close of the breakout candle"),
+                StrategyRuleDoc("Stop Loss", "Entry minus Max Stop Loss points (0 = no stop)"),
+                StrategyRuleDoc("First target (T1)", "Books one lot at entry + T1 R-multiple × Max Stop"),
+                StrategyRuleDoc("Target", "None — remaining lot runs to the crossover"),
+                StrategyRuleDoc("Exit", "Bearish EMA crossover, hard stop, or force-exit safety"),
             ),
         ),
     )

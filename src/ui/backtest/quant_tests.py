@@ -88,10 +88,17 @@ def _strategy_display_name(strategy_key: str) -> str:
 
 def _config_label(values: BacktestFormValues) -> str:
     """One-line summary of the strategy + key params a sweep actually ran with."""
-    return (
-        f"{_strategy_display_name(values.strategy_key)} · "
-        f"EMA {values.fast_ema}/{values.slow_ema} · RR {values.rr:g}"
+    base = f"{_strategy_display_name(values.strategy_key)} · EMA {values.fast_ema}/{values.slow_ema}"
+    uses_rr = next(
+        (d.uses_risk_reward for d in list_strategy_definitions() if d.key == values.strategy_key),
+        True,
     )
+    if uses_rr:
+        return f"{base} · RR {values.rr:g}"
+    stop_txt = f"Max Stop {values.max_stop_loss_points:g}" if values.max_stop_loss_points else "no stop"
+    if values.dual_target:
+        return f"{base} · {stop_txt} · T1 {values.dual_target_t1_r:g}R"
+    return f"{base} · {stop_txt}"
 
 
 def _render_config_label(values: BacktestFormValues) -> None:
@@ -252,7 +259,7 @@ def _render_rolling_section(values: BacktestFormValues, key_prefix: str) -> None
 
 
 def _dual_target_label(is_dual: bool) -> str:
-    return "With Dual Target (2 lots: R/2 + R)" if is_dual else "Without Dual Target (single lot)"
+    return "With Dual Target (2 lots: T1 + runner)" if is_dual else "Without Dual Target (single lot)"
 
 
 def _render_rolling_daily(outcome: RollingSweepResult) -> None:

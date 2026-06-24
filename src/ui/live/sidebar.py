@@ -17,6 +17,7 @@ from src.ui.backtest.data import (
     raw_kite,
 )
 from src.ui.backtest.models import BacktestFormValues
+from src.ui.backtest.strategy_controls import T1_R_STEP
 from src.ui.backtest.sidebar_components import render_kite_status, sidebar_heading
 from src.ui.live.models import LiveChartFormValues, LiveExecutionFormValues, LiveMonitorFormValues
 from src.ui.live.state import init_live_form_defaults, live_state_values, persist_current_live_state, save_live_form_state
@@ -284,7 +285,7 @@ def _timeframe_selectbox() -> str:
 
 
 def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float]:
-    definitions = list_strategy_definitions()
+    definitions = [d for d in list_strategy_definitions() if d.supports_live]
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
     if st.session_state.get("live_strategy_key") not in keys:
@@ -341,9 +342,9 @@ def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float
             "First target (T1) — R multiple",
             min_value=0.5,
             max_value=_live_t1_max_r,
-            step=0.5,
+            step=T1_R_STEP,
             key="live_dual_target_t1_r",
-            format="%.1f R",
+            format="%.2f R",
             on_change=persist_current_live_state,
             disabled=not dual_target,
             help="Where the first lot (T1) books, as an R multiple. Default RR/2.",
