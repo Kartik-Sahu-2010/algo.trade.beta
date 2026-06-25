@@ -6,7 +6,8 @@ Fill rules (match Pine Script process_orders_on_close=true):
   Entry : filled at close of the signal candle
     Stop  : next candle where low ≤ stop_loss  → fill at stop_loss unless strategy disables stop exits
   Target: next candle where high ≥ target    → fill at target
-  Force : close of the candle at/after force_exit_time
+  Force : open of the candle at/after force_exit_time (time-driven, mirrors the
+          live market square-off fired the instant the clock crosses force_exit_time)
   Same-candle conflict: governed by FillPolicy (default CONSERVATIVE = stop first)
 """
 from __future__ import annotations
@@ -99,6 +100,7 @@ class BacktestBroker(Broker):
         candle_timestamp,
         candle_slow_ema: Optional[float] = None,
         candle_fast_ema: Optional[float] = None,
+        candle_open: Optional[float] = None,
         is_force_exit: bool = False,
     ) -> bool:
         """
@@ -112,7 +114,7 @@ class BacktestBroker(Broker):
 
         # Time-based re-bracket: after the configured time without booking T1, drop the
         # target to entry + buffer and raise the stop to entry. Skipped on force-exit
-        # candles, which square off at the close regardless.
+        # candles, which square off at the open regardless.
         if not is_force_exit:
             self._maybe_apply_time_rebracket(trade, candle_high, candle_timestamp)
 
@@ -137,7 +139,11 @@ class BacktestBroker(Broker):
         if is_force_exit:
             if partial_hit:
                 self._book_partial(trade, candle_timestamp)
-            self._finalize_exit(trade, candle_close, ExitReason.FORCE_EXIT, candle_timestamp)
+            # Time-driven square-off: fill at the open of the force-exit candle, matching
+            # the live executor that fires a market order the instant the clock crosses
+            # force_exit_time (the start of this candle), not at its close.
+            force_exit_price = candle_open if candle_open is not None else candle_close
+            self._finalize_exit(trade, force_exit_price, ExitReason.FORCE_EXIT, candle_timestamp)
             return True
 
         if exit_policy == TARGET_OR_SLOW_EMA_CLOSE_EXIT:

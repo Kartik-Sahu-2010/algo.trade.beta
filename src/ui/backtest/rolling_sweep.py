@@ -70,6 +70,7 @@ def rolling_signature(values: BacktestFormValues, offset_count: int) -> tuple:
         float(values.dual_target_t1_r),
         bool(values.dual_target_breakeven), float(values.breakeven_buffer_r),
         bool(values.time_breakeven_enabled), float(values.time_breakeven_minutes),
+        bool(values.dual_target_risk_cap_enabled), float(values.dual_target_max_risk_points),
     )
 
 

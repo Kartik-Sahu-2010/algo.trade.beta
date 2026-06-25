@@ -154,6 +154,8 @@ def _collect_common_values(
         breakeven_buffer_r,
         time_breakeven_enabled,
         time_breakeven_minutes,
+        dual_target_risk_cap_enabled,
+        dual_target_max_risk_points,
     ) = _strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         _session_execution_controls(asset_type, lot_size)
@@ -180,6 +182,8 @@ def _collect_common_values(
         breakeven_buffer_r=breakeven_buffer_r,
         time_breakeven_enabled=time_breakeven_enabled,
         time_breakeven_minutes=time_breakeven_minutes,
+        dual_target_risk_cap_enabled=dual_target_risk_cap_enabled,
+        dual_target_max_risk_points=dual_target_max_risk_points,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,
@@ -334,6 +338,31 @@ def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float
                 "the first lot as a partial."
             ),
         )
+        dual_target_risk_cap_enabled = st.checkbox(
+            "Single lot when risk too wide",
+            key="live_dual_target_risk_cap_enabled",
+            on_change=persist_current_live_state,
+            disabled=not dual_target,
+            help=(
+                "When a trade's risk (entry - stop, in points) is greater than the "
+                "threshold below, skip the two-lot scale-out and take a single lot "
+                "instead — so the entry quantity and the resting target always match. "
+                "Trades at or below the threshold still use dual target. Requires Dual target."
+            ),
+        )
+        dual_target_max_risk_points = st.number_input(
+            "Max risk for dual target (points)",
+            min_value=0.0,
+            max_value=2000.0,
+            step=1.0,
+            key="live_dual_target_max_risk_points",
+            on_change=persist_current_live_state,
+            disabled=not (dual_target and dual_target_risk_cap_enabled),
+            help=(
+                "Risk threshold in points. If entry - stop exceeds this, the entry is "
+                "taken as a single lot (no dual target). 0 leaves dual target unchanged."
+            ),
+        )
         _live_t1_max_r = float(rr)
         _live_t1_cur = float(st.session_state.get("live_dual_target_t1_r", round(rr / 2.0, 1)) or round(rr / 2.0, 1))
         if _live_t1_cur > _live_t1_max_r:
@@ -402,6 +431,7 @@ def _strategy_controls() -> tuple[str, int, int, float, float, bool, bool, float
         strategy_key, fast_ema, slow_ema, rr, max_stop_loss_points,
         dual_target, dual_target_t1_r, dual_target_breakeven, breakeven_buffer_r,
         time_breakeven_enabled, time_breakeven_minutes,
+        dual_target_risk_cap_enabled, dual_target_max_risk_points,
     )
 
 

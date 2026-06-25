@@ -61,6 +61,8 @@ def _collect_values(asset_type: str, opt_underlying: str, opt_expiry) -> Backtes
         breakeven_buffer_r,
         time_breakeven_enabled,
         time_breakeven_minutes,
+        dual_target_risk_cap_enabled,
+        dual_target_max_risk_points,
     ) = strategy_controls()
     wait_min, force_exit_h, force_exit_m, order_qty, effective_qty, max_trades, max_daily_loss, max_capital, fill_policy = (
         session_execution_controls(asset_type, lot_size)
@@ -87,6 +89,8 @@ def _collect_values(asset_type: str, opt_underlying: str, opt_expiry) -> Backtes
         breakeven_buffer_r=breakeven_buffer_r,
         time_breakeven_enabled=time_breakeven_enabled,
         time_breakeven_minutes=time_breakeven_minutes,
+        dual_target_risk_cap_enabled=dual_target_risk_cap_enabled,
+        dual_target_max_risk_points=dual_target_max_risk_points,
         from_date=from_date,
         to_date=to_date,
         wait_min=wait_min,

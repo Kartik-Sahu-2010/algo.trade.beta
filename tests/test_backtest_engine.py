@@ -130,7 +130,7 @@ class TestBacktestEngine:
         assert float(row["pnl"]) > 0
 
     def test_force_exit_at_1510(self):
-        """Trade open past 15:10 → force exit at close of that candle."""
+        """Trade open past 15:10 → force exit at the open of that candle (time-driven)."""
         base = _make_scenario_df()
         extra = [
             # Safe candles that don't trigger SL/target
@@ -170,8 +170,8 @@ class TestBacktestEngine:
         assert float(row["partial_exit_price"]) == pytest.approx(123.0)
         assert float(row["partial_pnl"]) == pytest.approx(14.0)     # (123-109)*1
         assert row["exit_reason"] == ExitReason.FORCE_EXIT.value
-        assert float(row["final_exit_price"]) == pytest.approx(125.0)
-        assert float(row["pnl"]) == pytest.approx(30.0)             # 14 + (125-109)*1
+        assert float(row["final_exit_price"]) == pytest.approx(124.0)  # open of force-exit candle
+        assert float(row["pnl"]) == pytest.approx(29.0)             # 14 + (124-109)*1
 
     def test_dual_target_both_lots_hit_full_target(self):
         """Candle reaching the full target books R/2 lot + full-target lot in one trade."""

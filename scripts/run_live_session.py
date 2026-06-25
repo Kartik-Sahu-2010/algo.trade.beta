@@ -309,6 +309,8 @@ def _strategy_config_for_instrument(
         breakeven_buffer_r=float(common.get("breakeven_buffer_r", 0.0)),
         time_breakeven_enabled=bool(common.get("time_breakeven_enabled", False)),
         time_breakeven_minutes=float(common.get("time_breakeven_minutes", 15.0)),
+        dual_target_risk_cap_enabled=bool(common.get("dual_target_risk_cap_enabled", False)),
+        dual_target_max_risk_points=float(common.get("dual_target_max_risk_points", 0.0)),
     )
 
 

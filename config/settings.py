@@ -162,6 +162,24 @@ class StrategyConfig(BaseSettings):
             "candle whose timestamp is at least this many minutes after the entry candle."
         ),
     )
+    dual_target_risk_cap_enabled: bool = Field(
+        default=False,
+        description=(
+            "Backtest-only dual-target gate. When true, an entry whose risk (entry - stop, "
+            "in points) exceeds `dual_target_max_risk_points` is taken as a single lot "
+            "instead of the dual-target scale-out. Trades at or below the threshold still "
+            "use dual target. No effect unless dual_target is on."
+        ),
+    )
+    dual_target_max_risk_points: float = Field(
+        default=0.0,
+        ge=0,
+        description=(
+            "Risk threshold in points for dual_target_risk_cap_enabled. When the trade's "
+            "risk (entry - stop) is greater than this value, the dual-target scale-out is "
+            "skipped and a single lot is taken."
+        ),
+    )
 
     # --- Risk ---
     max_daily_loss: float = Field(default=5000.0, gt=0)

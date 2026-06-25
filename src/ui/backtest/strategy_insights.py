@@ -110,6 +110,8 @@ def strategy_insight_signature(values: BacktestFormValues) -> tuple[object, ...]
         float(values.breakeven_buffer_r),
         bool(values.time_breakeven_enabled),
         float(values.time_breakeven_minutes),
+        bool(values.dual_target_risk_cap_enabled),
+        float(values.dual_target_max_risk_points),
         int(values.force_exit_h),
         int(values.force_exit_m),
     )
@@ -434,6 +436,8 @@ def _strategy_config(
         breakeven_buffer_r=float(values.breakeven_buffer_r),
         time_breakeven_enabled=bool(values.time_breakeven_enabled),
         time_breakeven_minutes=float(values.time_breakeven_minutes),
+        dual_target_risk_cap_enabled=bool(values.dual_target_risk_cap_enabled),
+        dual_target_max_risk_points=float(values.dual_target_max_risk_points),
     )
 
 

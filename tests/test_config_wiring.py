@@ -35,6 +35,8 @@ STRATEGY_KNOBS = [
     ("breakeven_buffer_r", "breakeven_buffer_r", 1.0, 0.0),
     ("time_breakeven_enabled", "time_breakeven_enabled", True, False),
     ("time_breakeven_minutes", "time_breakeven_minutes", 20.0, 15.0),
+    ("dual_target_risk_cap_enabled", "dual_target_risk_cap_enabled", True, False),
+    ("dual_target_max_risk_points", "dual_target_max_risk_points", 25.0, 0.0),
 ]
 
 # SweepConfig uses `rr` for the risk:reward field; the rest match the form field names.
@@ -76,6 +78,8 @@ def _form_values() -> BacktestFormValues:
         breakeven_buffer_r=1.0,
         time_breakeven_enabled=True,
         time_breakeven_minutes=20.0,
+        dual_target_risk_cap_enabled=True,
+        dual_target_max_risk_points=25.0,
     )
 
 

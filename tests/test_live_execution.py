@@ -552,6 +552,31 @@ class TestLiveSignalExecutor:
         assert gtt_trigger_id in order_client.deleted_gtt_ids
         assert any(trigger["status"] == "deleted" for trigger in order_client.gtts.values())
 
+    def test_software_stop_cancels_resting_target_even_when_metadata_lost(self, tmp_path):
+        # Regression for the 2026-06-24 live incident: the resting target SELL was never
+        # cancelled before the stop SELL, so target(65) + stop(65) > long(65) and Kite
+        # rejected the stop as a margin short ("Insufficient funds") in an endless retry
+        # loop — the stop never executed. Here we simulate the bookkeeping that let the
+        # target slip through (metadata id dropped) and assert the order-book sweep still
+        # cancels the resting target so the stop is not a net short.
+        executor, tick_store, order_client, _audit = _executor(tmp_path)
+        executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+        entry_result = executor.execute_signal(_signal())
+        assert entry_result.trade is not None
+        target_order_id = str(entry_result.trade.metadata["target_order_id"])
+        # The metadata path can no longer find the resting target; only the order book can.
+        entry_result.trade.metadata["target_order_id"] = ""
+        assert order_client.orders[target_order_id].status == "OPEN"
+
+        tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=146.0, best_bid=146.0, timestamp=_ts()))
+        exit_result = executor.monitor_trade_until_exit(entry_result.trade, timeout_seconds=0.2)
+
+        assert exit_result.status == "CLOSED"
+        assert exit_result.reason == "STOP_LOSS"
+        assert target_order_id in order_client.cancelled_order_ids
+        assert order_client.orders[target_order_id].status == "CANCELLED"
+
     def test_software_stop_reuses_target_fill_during_cancel(self, tmp_path):
         executor, tick_store, order_client, _audit = _executor(tmp_path, order_client=TargetFillsDuringCancelClient())
         executor.live_config = _live_cfg(tmp_path, software_exit_only=True)
@@ -1345,6 +1370,49 @@ def test_dual_target_entry_doubles_qty_and_rests_two_targets(tmp_path):
     assert gtt["orders"][0]["quantity"] == 150
     assert gtt["orders"][0]["order_type"] == "MARKET"
     assert "price" not in gtt["orders"][0]
+
+
+def test_dual_target_risk_cap_takes_single_lot_when_risk_exceeds(tmp_path):
+    # Signal risk = entry 155 - stop 145 = 10 points; cap at 5 => too wide => single lot.
+    executor, tick_store, order_client, _audit = _dual_executor(
+        tmp_path,
+        dual_target_risk_cap_enabled=True,
+        dual_target_max_risk_points=5.0,
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+    result = executor.execute_signal(_signal())
+
+    assert result.status == "OPEN"
+    assert result.trade is not None
+    assert result.trade.quantity == 75                          # one lot, not doubled
+    # Exactly one resting sell (the single full target), so buy qty == rested sell qty.
+    sells = [r for r in order_client.requests if r.side == Side.SELL]
+    assert [r.order_type for r in sells] == ["LIMIT"]
+    assert sells[0].quantity == 75 and sells[0].price == pytest.approx(185.0)
+    # No scale-out machinery is armed.
+    assert int(result.trade.metadata.get("scale_out_qty", 0)) == 0
+    assert not result.trade.metadata.get("target1_order_id")
+    assert not result.trade.metadata.get("target2_order_id")
+    gtt = order_client.gtts[result.trade.metadata["gtt_stop_trigger_id"]]
+    assert gtt["orders"][0]["quantity"] == 75
+
+
+def test_dual_target_risk_cap_keeps_dual_when_risk_within(tmp_path):
+    # Same 10-point risk, but threshold 20 (>= risk) leaves dual-target intact.
+    executor, tick_store, order_client, _audit = _dual_executor(
+        tmp_path,
+        dual_target_risk_cap_enabled=True,
+        dual_target_max_risk_points=20.0,
+    )
+    tick_store.update(MarketTick(12345, "NIFTY26JUN25000CE", last_price=154.0, best_ask=154.0, timestamp=_ts()))
+
+    result = executor.execute_signal(_signal())
+
+    assert result.trade.quantity == 150
+    sells = [r for r in order_client.requests if r.side == Side.SELL]
+    assert [r.order_type for r in sells] == ["LIMIT", "LIMIT"]
+    assert int(result.trade.metadata["scale_out_qty"]) == 75
 
 
 def test_dual_target_books_partial_and_reduces_gtt_to_one_lot(tmp_path):

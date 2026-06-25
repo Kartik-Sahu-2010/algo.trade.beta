@@ -61,6 +61,8 @@ class SweepConfig:
     breakeven_buffer_r: float = 0.0
     time_breakeven_enabled: bool = False
     time_breakeven_minutes: float = 15.0
+    dual_target_risk_cap_enabled: bool = False
+    dual_target_max_risk_points: float = 0.0
 
 
 def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
@@ -74,6 +76,7 @@ def sweep_signature(values: BacktestFormValues, strike_count: int) -> tuple:
         float(values.dual_target_t1_r),
         bool(values.dual_target_breakeven), float(values.breakeven_buffer_r),
         bool(values.time_breakeven_enabled), float(values.time_breakeven_minutes),
+        bool(values.dual_target_risk_cap_enabled), float(values.dual_target_max_risk_points),
     )
 
 
@@ -179,6 +182,8 @@ def _sweep_config(values: BacktestFormValues, strike_count: int) -> SweepConfig:
         breakeven_buffer_r=float(values.breakeven_buffer_r),
         time_breakeven_enabled=bool(values.time_breakeven_enabled),
         time_breakeven_minutes=float(values.time_breakeven_minutes),
+        dual_target_risk_cap_enabled=bool(values.dual_target_risk_cap_enabled),
+        dual_target_max_risk_points=float(values.dual_target_max_risk_points),
     )
 
 
@@ -241,6 +246,8 @@ def sweep_strategy_config(cfg: SweepConfig, symbol: str, token: int, use_dual: b
         breakeven_buffer_r=float(cfg.breakeven_buffer_r),
         time_breakeven_enabled=bool(cfg.time_breakeven_enabled),
         time_breakeven_minutes=float(cfg.time_breakeven_minutes),
+        dual_target_risk_cap_enabled=bool(cfg.dual_target_risk_cap_enabled),
+        dual_target_max_risk_points=float(cfg.dual_target_max_risk_points),
     )
 
 

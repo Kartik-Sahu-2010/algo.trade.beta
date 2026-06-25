@@ -68,6 +68,8 @@ def worker_config_snapshot(values: LiveMonitorFormValues) -> dict[str, Any]:
             "breakeven_buffer_r": getattr(common, "breakeven_buffer_r", 0.0),
             "time_breakeven_enabled": getattr(common, "time_breakeven_enabled", False),
             "time_breakeven_minutes": getattr(common, "time_breakeven_minutes", 15.0),
+            "dual_target_risk_cap_enabled": getattr(common, "dual_target_risk_cap_enabled", False),
+            "dual_target_max_risk_points": getattr(common, "dual_target_max_risk_points", 0.0),
             "data_source": common.data_source,
             "csv_path": common.csv_path,
         },

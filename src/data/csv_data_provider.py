@@ -39,7 +39,7 @@ def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 def _parse_timestamp(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    ts = pd.to_datetime(df["timestamp"], infer_datetime_format=True)
+    ts = pd.to_datetime(df["timestamp"])
     if ts.dt.tz is None:
         ts = ts.dt.tz_localize(IST)
     else:

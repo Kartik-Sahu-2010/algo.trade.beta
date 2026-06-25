@@ -92,6 +92,8 @@ def test_strategy_insight_config_uses_sidebar_rr_and_dual_target_break_even() ->
         breakeven_buffer_r=1.25,
         time_breakeven_enabled=True,
         time_breakeven_minutes=20.0,
+        dual_target_risk_cap_enabled=False,
+        dual_target_max_risk_points=0.0,
     )
 
     config = _strategy_config(values, 12345, "NIFTY 23500 CE", 9, 21)

@@ -39,6 +39,8 @@ class BacktestFormValues:
     breakeven_buffer_r: float = 0.0
     time_breakeven_enabled: bool = False
     time_breakeven_minutes: float = 15.0
+    dual_target_risk_cap_enabled: bool = False
+    dual_target_max_risk_points: float = 0.0
     run_requested: bool = False
 
 

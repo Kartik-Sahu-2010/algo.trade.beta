@@ -13,7 +13,7 @@ T1_R_MAX = 10.0
 T1_R_STEP = 0.25
 
 
-def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool, float, bool, float]:
+def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool, float, bool, float, bool, float]:
     definitions = list_strategy_definitions()
     definition_by_key = {definition.key: definition for definition in definitions}
     keys = list(definition_by_key)
@@ -99,6 +99,31 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool,
                 "remaining lot rides until the bearish crossover."
             ),
         )
+        dual_target_risk_cap_enabled = st.checkbox(
+            "Single lot when risk too wide",
+            key="bt_dual_target_risk_cap_enabled",
+            on_change=persist_current_session_state,
+            disabled=not dual_target,
+            help=(
+                "When a trade's risk (entry - stop, in points) is greater than the "
+                "threshold below, skip the dual-target scale-out and take a single lot "
+                "instead. Trades at or below the threshold still use dual target. "
+                "Requires Dual target. Backtest only."
+            ),
+        )
+        dual_target_max_risk_points = st.number_input(
+            "Max risk for dual target (points)",
+            min_value=0.0,
+            max_value=2000.0,
+            step=1.0,
+            key="bt_dual_target_max_risk_points",
+            on_change=persist_current_session_state,
+            disabled=not (dual_target and dual_target_risk_cap_enabled),
+            help=(
+                "Risk threshold in points. If entry - stop exceeds this, the entry is "
+                "taken as a single lot (no dual target). 0 leaves dual target unchanged."
+            ),
+        )
         dual_target_breakeven = st.checkbox(
             "Dual target break-even",
             key="bt_dual_target_breakeven",
@@ -163,6 +188,8 @@ def strategy_controls() -> tuple[str, int, int, float, float, bool, float, bool,
         breakeven_buffer_r,
         time_breakeven_enabled,
         time_breakeven_minutes,
+        dual_target_risk_cap_enabled,
+        dual_target_max_risk_points,
     )
 
 

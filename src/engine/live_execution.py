@@ -1227,6 +1227,23 @@ class LiveSignalExecutor:
     def _dual_target_enabled(self) -> bool:
         return bool(getattr(self.strategy_config, "dual_target", False))
 
+    def _risk_exceeds_dual_target_cap(self, signal: Signal) -> bool:
+        """True when the dual-target risk cap is on and this signal's risk is too wide.
+
+        Risk is the planned stop distance in points (entry - stop), matching the
+        backtest's ``BacktestEngine._risk_exceeds_dual_target_cap``. When it exceeds
+        the configured threshold the entry is taken as a single lot instead of the
+        two-lot scale-out, so the resting sell quantity always matches the buy. A
+        non-positive threshold leaves dual target unchanged.
+        """
+        if not bool(getattr(self.strategy_config, "dual_target_risk_cap_enabled", False)):
+            return False
+        threshold = float(getattr(self.strategy_config, "dual_target_max_risk_points", 0.0) or 0.0)
+        if threshold <= 0:
+            return False
+        risk_points = float(signal.entry_price - signal.stop_loss)
+        return risk_points > threshold
+
     def _t1_r_multiple(self) -> float:
         """R multiple at which the first lot (T1) books. 0 -> auto = RR/2; capped at RR.
         Mirrors the backtest BacktestEngine._t1_r_multiple."""
@@ -1245,6 +1262,8 @@ class LiveSignalExecutor:
         lot is booked.
         """
         if not self._dual_target_enabled() or base_quantity <= 0:
+            return signal, base_quantity
+        if self._risk_exceeds_dual_target_cap(signal):
             return signal, base_quantity
         rr = float(self.strategy_config.risk_reward)
         t1_fraction = (self._t1_r_multiple() / rr) if rr > 0 else 0.5
@@ -1604,6 +1623,13 @@ class LiveSignalExecutor:
             and protective_exit
             and not escalate_stop_to_market
         )
+        if protective_exit:
+            # Clear any resting target/T1 SELL before placing the stop SELL so the broker
+            # never sees more sells than the open long (which it rejects as a margin short).
+            # Runs on the escalation/MARKET path and every retry, not just the first attempt.
+            self._cancel_resting_protective_sells(
+                trade, instrument_token, exclude_order_id=str(trade.metadata.get("active_exit_order_id", ""))
+            )
         request = OrderRequest(
             symbol=trade.symbol,
             exchange=self.strategy_config.exchange,
@@ -1919,6 +1945,42 @@ class LiveSignalExecutor:
             }
         )
         return False, None
+
+    def _cancel_resting_protective_sells(self, trade: Trade, instrument_token: int, exclude_order_id: str = "") -> None:
+        # Authoritative guard against the "Insufficient funds / margin" rejection seen on
+        # protective exits: any resting SELL still open (a target / T1 that was never
+        # cancelled) plus the new stop SELL together exceed the long quantity, so Kite
+        # treats the stop as a naked short and rejects it — leaving the position unstopped.
+        # Reads the live order book rather than trusting trade metadata, since a missing or
+        # stale target_order_id is exactly how the resting target slips through.
+        try:
+            orders = self.order_client.get_orders()
+        except Exception as exc:
+            logger.error(
+                "Could not list orders to clear resting sells before protective exit trade_id={}: {}",
+                trade.trade_id,
+                exc,
+            )
+            return
+        if not isinstance(orders, list):
+            return
+        open_states = {"OPEN", "PENDING", "OPEN PENDING", "TRIGGER PENDING", "MODIFY PENDING", "AMO REQ RECEIVED"}
+        symbol = str(trade.symbol).upper()
+        exclude = str(exclude_order_id)
+        for item in orders:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("transaction_type", "")).upper() != Side.SELL.value:
+                continue
+            item_symbol = str(item.get("tradingsymbol") or item.get("symbol") or "").upper()
+            if symbol and item_symbol and item_symbol != symbol:
+                continue
+            if str(item.get("status", "")).upper() not in open_states:
+                continue
+            order_id = str(item.get("order_id", ""))
+            if not order_id or order_id == exclude:
+                continue
+            self._cancel_order_verified(trade, order_id, "RESTING_SELL", instrument_token)
 
     def _resolve_active_software_exit_order(self, trade: Trade, reason: ExitReason, instrument_token: int) -> Optional[OrderSnapshot]:
         active_order_id = str(trade.metadata.get("active_exit_order_id", ""))

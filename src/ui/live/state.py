@@ -88,6 +88,8 @@ def init_live_form_defaults() -> None:
     set_default("live_breakeven_buffer_r", saved.get("breakeven_buffer_r"), 0.0, float)
     set_default("live_time_breakeven_enabled", saved.get("time_breakeven_enabled"), False, bool)
     set_default("live_time_breakeven_minutes", saved.get("time_breakeven_minutes"), 15.0, float)
+    set_default("live_dual_target_risk_cap_enabled", saved.get("dual_target_risk_cap_enabled"), False, bool)
+    set_default("live_dual_target_max_risk_points", saved.get("dual_target_max_risk_points"), 0.0, float)
     set_default("live_from_date", saved.get("from_date"), date.today() - timedelta(days=6), lambda value: _date_from_saved(value, date.today() - timedelta(days=6)))
     set_default("live_to_date", saved.get("to_date"), date.today(), lambda value: _date_from_saved(value, date.today()))
     set_default("live_wait_min", saved.get("wait_min"), 50, int)
@@ -172,6 +174,8 @@ def live_state_values() -> dict[str, object]:
         "breakeven_buffer_r": float(st.session_state.get("live_breakeven_buffer_r", 0.0) or 0.0),
         "time_breakeven_enabled": bool(st.session_state.get("live_time_breakeven_enabled", False)),
         "time_breakeven_minutes": float(st.session_state.get("live_time_breakeven_minutes", 15.0) or 15.0),
+        "dual_target_risk_cap_enabled": bool(st.session_state.get("live_dual_target_risk_cap_enabled", False)),
+        "dual_target_max_risk_points": float(st.session_state.get("live_dual_target_max_risk_points", 0.0) or 0.0),
         "from_date": str(st.session_state.get("live_from_date", date.today() - timedelta(days=6))),
         "to_date": str(st.session_state.get("live_to_date", date.today())),
         "wait_min": int(st.session_state.get("live_wait_min", 50) or 50),

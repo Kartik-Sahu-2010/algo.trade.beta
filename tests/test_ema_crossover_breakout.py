@@ -326,7 +326,7 @@ def test_end_to_end_dual_target_inactive_without_max_stop():
 
 def test_end_to_end_force_exit_when_no_crossover():
     rows = _entry_rows() + [
-        # No crossover before the force-exit time -> squared off at the close.
+        # No crossover before the force-exit time -> squared off at the open (time-driven).
         _row("15:10", 120, 125, 118, 122, 110.0, 101.0),
     ]
     cfg = _cfg()
@@ -335,4 +335,4 @@ def test_end_to_end_force_exit_when_no_crossover():
     assert len(result.trades) == 1
     trade = result.trades.iloc[0]
     assert trade["exit_reason"] == ExitReason.FORCE_EXIT.value
-    assert float(trade["exit_price"]) == pytest.approx(122.0)
+    assert float(trade["exit_price"]) == pytest.approx(120.0)

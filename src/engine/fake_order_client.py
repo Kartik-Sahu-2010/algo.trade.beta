@@ -125,7 +125,19 @@ class FakeLiveOrderClient:
         return {"net": []}
 
     def get_orders(self) -> list[dict[str, object]]:
-        return [snapshot.raw or {"order_id": snapshot.order_id, "status": snapshot.status} for snapshot in self.orders.values()]
+        return [
+            snapshot.raw
+            or {
+                "order_id": snapshot.order_id,
+                "status": snapshot.status,
+                "tradingsymbol": snapshot.symbol,
+                "exchange": snapshot.exchange,
+                "transaction_type": snapshot.side,
+                "quantity": snapshot.quantity,
+                "pending_quantity": snapshot.pending_quantity,
+            }
+            for snapshot in self.orders.values()
+        ]
 
     def place_gtt(
         self,

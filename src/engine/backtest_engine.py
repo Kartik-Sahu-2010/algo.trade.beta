@@ -5,7 +5,8 @@ Execution model (matches Pine Script process_orders_on_close=true):
   - At candle[i]: ask strategy for signal using candles[0..i]
   - If BUY signal: entry at candle[i].close
   - At candle[i+1] onward: check stop/target/force_exit using that candle's OHLC
-  - Force exit: close position at close of the candle that crosses force_exit_time
+  - Force exit: time-driven — close position at the OPEN of the candle that crosses
+    force_exit_time (mirrors the live market square-off fired at force_exit_time)
 """
 from __future__ import annotations
 
@@ -103,6 +104,7 @@ class BacktestEngine:
                     candle_high=float(row["high"]),
                     candle_low=float(row["low"]),
                     candle_close=float(row["close"]),
+                    candle_open=float(row["open"]),
                     candle_timestamp=ts,
                     candle_slow_ema=float(row[slow_ema_col]) if slow_ema_col in row else None,
                     candle_fast_ema=float(row[fast_ema_col]) if fast_ema_col in row else None,
@@ -161,7 +163,7 @@ class BacktestEngine:
         """
         time_be_meta = self._time_breakeven_metadata(signal)
 
-        if not self.cfg.dual_target:
+        if not self.cfg.dual_target or self._risk_exceeds_dual_target_cap(signal):
             if time_be_meta:
                 signal = replace(signal, metadata={**signal.metadata, **time_be_meta})
             return signal, self.cfg.quantity
@@ -196,6 +198,22 @@ class BacktestEngine:
             },
         )
         return scaled_signal, lot * 2
+
+    def _risk_exceeds_dual_target_cap(self, signal) -> bool:
+        """
+        True when the dual-target risk cap is on and this trade's risk is too wide.
+
+        Risk is the stop distance in points (entry - stop). When it exceeds the
+        configured threshold the entry is taken as a single lot instead of the
+        dual-target scale-out. A non-positive threshold leaves dual target unchanged.
+        """
+        if not getattr(self.cfg, "dual_target_risk_cap_enabled", False):
+            return False
+        threshold = float(getattr(self.cfg, "dual_target_max_risk_points", 0.0) or 0.0)
+        if threshold <= 0:
+            return False
+        risk_points = float(signal.entry_price - signal.stop_loss)
+        return risk_points > threshold
 
     def _time_breakeven_metadata(self, signal) -> dict:
         """
