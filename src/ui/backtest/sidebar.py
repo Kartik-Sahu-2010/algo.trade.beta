@@ -49,6 +49,24 @@ def _collect_values(asset_type: str, opt_underlying: str, opt_expiry) -> Backtes
             on_change=persist_current_session_state,
         )
 
+    with st.expander("\uf0e7  Forward Test", expanded=False):
+        st.checkbox(
+            "Enable forward test split",
+            key="bt_ft_enabled",
+            help="Splits the date range into in-sample and forward test windows.",
+        )
+        if st.session_state.get("bt_ft_enabled"):
+            st.slider(
+                "In-sample %",
+                min_value=30,
+                max_value=80,
+                value=st.session_state.get("bt_ft_split_pct", 50),
+                step=5,
+                key="bt_ft_split_pct",
+                help="Percentage of trading days for in-sample. Remainder is the forward (unseen) window.",
+                format="%d%%",
+            )
+
     (
         strategy_key,
         fast_ema,

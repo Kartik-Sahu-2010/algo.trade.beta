@@ -40,8 +40,8 @@ _RATING_SCORE = {
 # Annualisation factor used for per-trade Sharpe/Sortino, matching the rest of the app.
 _TRADING_DAYS = 252
 # Monte Carlo sizing — capped so memory stays bounded for very long backtests.
-_MC_DEFAULT_SIMS = 5000
-_MC_MAX_CELLS = 6_000_000
+_MC_DEFAULT_SIMS = 100_000
+_MC_MAX_CELLS = 20_000_000
 
 
 @dataclass
@@ -556,7 +556,7 @@ def _variant_result(label: str, strike: float, opt_type: str, pnls: np.ndarray) 
     n = int(pnls.size)
     total = float(pnls.sum()) if n else 0.0
     if n >= 2:
-        mc = monte_carlo_bootstrap(pnls, sims=1500)
+        mc = monte_carlo_bootstrap(pnls, sims=_MC_DEFAULT_SIMS)
         mc_prob = mc.get("prob_profit", 100.0 if total > 0 else 0.0)
     else:
         mc_prob = 100.0 if total > 0 else 0.0
@@ -605,12 +605,12 @@ def aggregate_durability(variants_input: list[dict]) -> DurabilityVerdict:
     pct_positive_exp = len(positive_exp) / len(traded) * 100.0
     sqns = [v.sqn for v in traded if v.sqn is not None]
     median_sqn = float(np.median(sqns)) if sqns else 0.0
-    robust_variants = [v for v in traded if v.profitable and (v.sqn or 0.0) >= 1.6]
+    robust_variants = [v for v in traded if v.profitable and v.mc_prob >= 65.0]
     consistency = len(robust_variants) / len(traded) * 100.0
     median_mc = float(np.median([v.mc_prob for v in traded]))
 
     pooled = np.concatenate([np.asarray(v["pnls"], dtype=float) for v in variants_input if len(v["pnls"]) > 0])
-    pooled_mc = monte_carlo_bootstrap(pooled, sims=5000) if pooled.size >= 2 else {}
+    pooled_mc = monte_carlo_bootstrap(pooled, sims=_MC_DEFAULT_SIMS) if pooled.size >= 2 else {}
     pooled_mc_prob = pooled_mc.get("prob_profit", 100.0 if float(pooled.sum()) > 0 else 0.0)
 
     level, rating = _confidence_level(pct_profitable, pooled_mc_prob, median_sqn, consistency)
@@ -632,10 +632,12 @@ def aggregate_durability(variants_input: list[dict]) -> DurabilityVerdict:
         ),
         QuantMetric(
             key="cross_strike_consistency", label="Consistency Score", value=consistency,
-            display=f"{consistency:.0f}%", rating=_rate_higher(consistency, 40, 60, 80),
+            display=f"{len(robust_variants)}/{len(traded)} ({consistency:.0f}%)",
+            rating=_rate_higher(consistency, 40, 60, 80),
             category="Cross-Strike Confidence",
-            explanation="Share of variants that are both profitable AND statistically decent (SQN ≥ 1.6). "
-                        "This is the cleanest 'do I trust it' number — higher means the quality holds across strikes.",
+            explanation="Share of variants that are both profitable AND have a Monte Carlo probability ≥ 65%. "
+                        "MC probability is sample-size aware (unlike SQN), so it gives a fair verdict even with "
+                        "10–20 trades. Higher means the quality holds consistently across strikes.",
         ),
         QuantMetric(
             key="median_sqn", label="Median System Quality", value=median_sqn,

@@ -11,7 +11,7 @@ import streamlit as st
 
 from src.ui.backtest.models import BacktestFormValues
 from src.ui.backtest.results import render_dual_option_results, render_empty_state, render_header, render_results
-from src.ui.backtest.runner import run_backtest
+from src.ui.backtest.runner import run_backtest, run_forward_test
 from src.ui.backtest.sidebar import render_sidebar
 from src.ui.backtest.state import form_state_values, save_form_state
 
@@ -52,6 +52,12 @@ def _execute_backtest(values: BacktestFormValues) -> None:
     st.session_state["bt_params"] = run_result.params
     st.session_state["bt_result_mode"] = values.opt_type
 
+    if st.session_state.get("bt_ft_enabled"):
+        split_pct = int(st.session_state.get("bt_ft_split_pct", 50))
+        st.session_state["bt_fwd_result"] = run_forward_test(values, split_pct)
+    else:
+        st.session_state.pop("bt_fwd_result", None)
+
     payload = values.__dict__.copy()
     payload.pop("run_requested", None)
     save_form_state(form_state_values(**payload))
@@ -69,6 +75,16 @@ def _execute_dual_option_backtest(values: BacktestFormValues) -> None:
     st.session_state["bt_result"] = results
     st.session_state["bt_params"] = params
     st.session_state["bt_result_mode"] = "BOTH"
+
+    if st.session_state.get("bt_ft_enabled"):
+        split_pct = int(st.session_state.get("bt_ft_split_pct", 50))
+        fwd_dual: dict[str, object] = {}
+        for opt_type in ("CE", "PE"):
+            leg_values = _with_option_type(values, opt_type)
+            fwd_dual[opt_type] = run_forward_test(leg_values, split_pct)
+        st.session_state["bt_fwd_result"] = fwd_dual
+    else:
+        st.session_state.pop("bt_fwd_result", None)
 
     payload = values.__dict__.copy()
     payload.pop("run_requested", None)

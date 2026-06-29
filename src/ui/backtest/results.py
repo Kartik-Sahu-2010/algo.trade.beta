@@ -68,9 +68,9 @@ def render_results(result, params: dict[str, object], values: BacktestFormValues
     _render_result_header(params)
     tabs = st.tabs([
         "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades",
-        "\uf0c3  Quant Tests", "\uf002  Strategy Insight"
+        "\uf0c3  Quant Tests", "\uf002  Strategy Insight", "\uf0e7  Forward Test"
     ])
-    tab_overview, tab_analytics, tab_chart, tab_trades, tab_quant, tab_insight = tabs
+    tab_overview, tab_analytics, tab_chart, tab_trades, tab_quant, tab_insight, tab_fwd = tabs
 
     with tab_overview:
         _render_overview(result)
@@ -93,6 +93,9 @@ def render_results(result, params: dict[str, object], values: BacktestFormValues
         else:
             render_strategy_insight_tab(values)
 
+    with tab_fwd:
+        _render_forward_test_tab()
+
 
 def render_dual_option_results(
     results: dict[str, object],
@@ -109,9 +112,9 @@ def render_dual_option_results(
 
     tabs = st.tabs([
         "\uf080  Overview", "\uf1fe  Analytics Charts", "\uf201  Chart", "\uf03a  Trades",
-        "\uf0c3  Quant Tests", "\uf002  Strategy Insight"
+        "\uf0c3  Quant Tests", "\uf002  Strategy Insight", "\uf0e7  Forward Test"
     ])
-    tab_overview, tab_analytics, tab_chart, tab_trades, tab_quant, tab_insight = tabs
+    tab_overview, tab_analytics, tab_chart, tab_trades, tab_quant, tab_insight, tab_fwd = tabs
 
     with tab_overview:
         _render_overview(combined_result)
@@ -138,6 +141,9 @@ def render_dual_option_results(
             st.info("Strategy Insight is available after rendering the Backtest page controls.")
         else:
             render_strategy_insight_tab(values)
+
+    with tab_fwd:
+        _render_forward_test_tab(dual=True)
 
 
 def _combine_option_results(results: dict[str, object]) -> BacktestResult:
@@ -418,3 +424,89 @@ def _render_trades(result, params: dict[str, object], key_prefix: str) -> None:
     st.subheader("Signals")
     render_signals_table(result.signals_df)
     download_signals_csv(result.signals_df, f"{params['symbol']}_signals.csv", key=f"{key_prefix}_signals_csv")
+
+
+def _render_forward_test_tab(dual: bool = False) -> None:
+    fwd = st.session_state.get("bt_fwd_result")
+    if fwd is None:
+        st.info(
+            "Enable **Forward Test** in the sidebar (⚡ Forward Test expander) "
+            "and re-run the backtest to split your date range into in-sample and forward windows."
+        )
+        return
+
+    if dual and isinstance(fwd, dict):
+        leg_tabs = st.tabs(["CE", "PE"])
+        for leg, leg_tab in zip(("CE", "PE"), leg_tabs):
+            with leg_tab:
+                if leg in fwd:
+                    _render_single_forward_result(fwd[leg], key_suffix=leg.lower())
+        return
+
+    _render_single_forward_result(fwd, key_suffix="single")
+
+
+def _render_single_forward_result(fwd: object, key_suffix: str = "single") -> None:
+    ins = fwd.in_sample
+    out = fwd.forward
+    split_pct = fwd.split_pct
+
+    st.markdown(
+        f"**Split:** {split_pct}% in-sample · {fwd.in_sample_days} trading days  "
+        f"→  {100 - split_pct}% forward · {fwd.forward_days} trading days  \n"
+        f"**Cutoff date:** `{fwd.split_date}`"
+    )
+    st.divider()
+
+    _render_forward_comparison(ins, fwd)
+
+    st.subheader("Equity Curves")
+    col1, col2 = st.columns(2)
+    with col1:
+        st.caption(f"In-Sample — {fwd.in_sample_days} days")
+        if not ins.equity_curve.empty:
+            st.plotly_chart(build_equity_curve(ins.equity_curve, ins.trades), width="stretch", key=f"ft_eq_in_{key_suffix}")
+        else:
+            st.info("No closed trades in in-sample period.")
+    with col2:
+        st.caption(f"Forward Test — {fwd.forward_days} days")
+        if not out.equity_curve.empty:
+            st.plotly_chart(build_equity_curve(out.equity_curve, out.trades), width="stretch", key=f"ft_eq_fwd_{key_suffix}")
+        else:
+            st.info("No closed trades in forward test period.")
+
+
+def _render_forward_comparison(ins, fwd) -> None:
+    out = fwd.forward
+    im = ins.metrics
+    fm = out.metrics
+
+    def _pnl(v: object) -> str:
+        return f"₹{float(v or 0):,.0f}"
+
+    def _pct(v: object) -> str:
+        return f"{float(v or 0):.1f}%"
+
+    def _num(v: object) -> str:
+        f = float(v or 0)
+        return "∞" if f == float("inf") else f"{f:.2f}"
+
+    def _held(ok: bool) -> str:
+        return "✅" if ok else "❌"
+
+    in_label = f"In-Sample ({fwd.in_sample_days}d)"
+    fwd_label = f"Forward ({fwd.forward_days}d)"
+
+    rows = [
+        ("Total Trades",  str(im.get("total_trades", 0)),        str(fm.get("total_trades", 0)),        _held(fm.get("total_trades", 0) > 0)),
+        ("Win Rate",      _pct(im.get("win_rate", 0)),            _pct(fm.get("win_rate", 0)),            _held(abs(float(fm.get("win_rate", 0) or 0) - float(im.get("win_rate", 0) or 0)) <= 15)),
+        ("Total PnL",     _pnl(im.get("total_pnl", 0)),           _pnl(fm.get("total_pnl", 0)),           _held(float(fm.get("total_pnl", 0) or 0) > 0)),
+        ("Avg Trade PnL", _pnl(im.get("avg_pnl", 0)),             _pnl(fm.get("avg_pnl", 0)),             _held(float(fm.get("avg_pnl", 0) or 0) > 0)),
+        ("Profit Factor", _num(im.get("profit_factor", 0)),        _num(fm.get("profit_factor", 0)),        _held(float(fm.get("profit_factor", 0) or 0) > 1.0)),
+        ("Max Drawdown",  _pnl(im.get("max_drawdown", 0)),         _pnl(fm.get("max_drawdown", 0)),         _held(float(fm.get("max_drawdown", 0) or 0) <= float(im.get("max_drawdown", 0) or 1) * 1.5)),
+        ("Expectancy",    _pnl(im.get("expectancy", 0)),           _pnl(fm.get("expectancy", 0)),           _held(float(fm.get("expectancy", 0) or 0) > 0)),
+        ("Sharpe Ratio",  _num(im.get("sharpe_ratio") or 0),       _num(fm.get("sharpe_ratio") or 0),       _held(float(fm.get("sharpe_ratio") or 0) > 0)),
+    ]
+
+    df = pd.DataFrame(rows, columns=["Metric", in_label, fwd_label, "Held?"])
+    st.dataframe(df, width="stretch", hide_index=True)

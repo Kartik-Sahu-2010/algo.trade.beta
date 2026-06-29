@@ -1,6 +1,10 @@
 """Backtest execution orchestration for the Streamlit UI."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date
+
+import pandas as pd
 import streamlit as st
 
 from config.settings import StrategyConfig
@@ -9,6 +13,17 @@ from src.engine.backtest_engine import BacktestEngine
 from src.strategies.registry import create_strategy, get_strategy_definition
 from src.ui.backtest.data import load_from_csv, load_from_kite, resolve_nfo_token
 from src.ui.backtest.models import BacktestFormValues, BacktestRunResult
+
+
+@dataclass(frozen=True)
+class ForwardTestRunResult:
+    in_sample: object
+    forward: object
+    split_date: date
+    in_sample_days: int
+    forward_days: int
+    split_pct: int
+    params: dict[str, object]
 
 
 def run_backtest(values: BacktestFormValues) -> BacktestRunResult:
@@ -126,3 +141,52 @@ def _build_strategy_config(values: BacktestFormValues, instrument_token: int) ->
     except Exception as exc:
         st.error(f"Invalid configuration: {exc}")
         st.stop()
+
+
+def run_forward_test(values: BacktestFormValues, split_pct: int = 50) -> ForwardTestRunResult:
+    if values.fast_ema >= values.slow_ema:
+        st.error("Fast EMA must be less than Slow EMA.")
+        st.stop()
+
+    instrument_token = _resolve_instrument_token(values)
+    candles = _load_candles(values, instrument_token)
+    if candles is None or candles.empty:
+        st.stop()
+
+    ts = pd.to_datetime(candles["timestamp"])
+    trading_days = sorted(ts.dt.date.unique())
+    n = len(trading_days)
+
+    if n < 6:
+        st.error(f"Need at least 6 trading days to split — only {n} found in the selected range.")
+        st.stop()
+
+    split_idx = max(3, min(n - 3, int(n * split_pct / 100)))
+    split_date = trading_days[split_idx]
+
+    in_candles = candles[ts.dt.date < split_date].reset_index(drop=True)
+    fwd_candles = candles[ts.dt.date >= split_date].reset_index(drop=True)
+
+    config = _build_strategy_config(values, instrument_token)
+    definition = get_strategy_definition(values.strategy_key)
+
+    with st.spinner(f"In-sample ({split_pct}% · {split_idx} days)..."):
+        result_in = BacktestEngine(create_strategy(values.strategy_key, config), config).run(in_candles)
+
+    with st.spinner(f"Forward test ({100 - split_pct}% · {n - split_idx} days)..."):
+        result_fwd = BacktestEngine(create_strategy(values.strategy_key, config), config).run(fwd_candles)
+
+    return ForwardTestRunResult(
+        in_sample=result_in,
+        forward=result_fwd,
+        split_date=split_date,
+        in_sample_days=split_idx,
+        forward_days=n - split_idx,
+        split_pct=split_pct,
+        params={
+            "strategy_key": values.strategy_key,
+            "strategy_name": definition.name,
+            "symbol": values.symbol,
+            "timeframe": values.timeframe,
+        },
+    )
