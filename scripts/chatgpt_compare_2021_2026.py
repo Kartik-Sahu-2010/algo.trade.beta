@@ -41,8 +41,6 @@ def load_strategy(module, file_map):
             try:
                 full = module.prepare_symbol(path, sym)
                 if not full.empty:
-                    # Keep pre-2021 history for indicator warm-up, then restrict
-                    # the actual trading/portfolio period to 2021 onward.
                     df = full.loc[full["Date"] >= START].copy()
                     if not df.empty:
                         usable = True
@@ -149,3 +147,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# trigger: rerun 2021-2026 comparison
