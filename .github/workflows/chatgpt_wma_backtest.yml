@@ -54,3 +54,5 @@ jobs:
           path: app/backtest_output/
           if-no-files-found: error
           retention-days: 7
+
+# trigger run
