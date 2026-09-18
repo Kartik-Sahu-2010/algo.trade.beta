@@ -1,11 +1,11 @@
-name: Supertrend 45x2 Benchmark
+name: Supertrend 45x2 5pct Half Book
 
 on:
   push:
     branches:
       - chatgpt-wma-backtest
     paths:
-      - "scripts/chatgpt_supertrend45_2_2021_2026.py"
+      - "scripts/chatgpt_supertrend45_2_5pct_half_2021_2026.py"
       - ".github/workflows/chatgpt_wma_backtest.yml"
   workflow_dispatch:
 
@@ -41,17 +41,17 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check numpy pandas
 
-      - name: Run Supertrend benchmark
+      - name: Run Supertrend partial-book benchmark
         run: |
           cd app/scripts
-          python chatgpt_supertrend45_2_2021_2026.py \
+          python chatgpt_supertrend45_2_5pct_half_2021_2026.py \
             --data-dir ../../nse-data/src/NSE_eod_data/daily \
-            --out-dir ../supertrend45_2_output
+            --out-dir ../supertrend45_2_5pct_half_output
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
-          name: supertrend45-2-2021-2026
-          path: app/supertrend45_2_output/
+          name: supertrend45-2-5pct-half-2021-2026
+          path: app/supertrend45_2_5pct_half_output/
           if-no-files-found: error
           retention-days: 7
