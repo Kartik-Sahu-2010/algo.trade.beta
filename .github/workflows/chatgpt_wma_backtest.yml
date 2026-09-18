@@ -5,7 +5,7 @@ on:
     branches:
       - chatgpt-wma-backtest
     paths:
-      - "scripts/chatgpt_concentration_sweep_2021_2026.py"
+      - "scripts/chatgpt_staggered_5_10_2021_2026.py"
       - ".github/workflows/chatgpt_wma_backtest.yml"
   workflow_dispatch:
 
@@ -41,17 +41,17 @@ jobs:
       - name: Install backtest dependencies
         run: python -m pip install --disable-pip-version-check numpy pandas
 
-      - name: Run concentration sweep 2021-2026
+      - name: Run staggered 5-10 strategy 2021-2026
         run: |
           cd app/scripts
-          python chatgpt_concentration_sweep_2021_2026.py \
+          python chatgpt_staggered_5_10_2021_2026.py \
             --data-dir ../../nse-data/src/NSE_eod_data/daily \
-            --out-dir ../backtest_output_concentration_sweep
+            --out-dir ../backtest_output_staggered_5_10
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
-          name: wma-concentration-sweep-2021-2026
-          path: app/backtest_output_concentration_sweep/
+          name: wma-staggered-5-10-2021-2026
+          path: app/backtest_output_staggered_5_10/
           if-no-files-found: error
           retention-days: 7
