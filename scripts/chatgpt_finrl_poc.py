@@ -17,7 +17,12 @@ import numpy as np
 import pandas as pd
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv
-from finrl.meta.env_stock_trading.env_stocktrading import StockTradingEnv
+import importlib.util
+FINRL_ENV_PATH = (Path(__file__).resolve().parents[2] / "finrl-src" / "finrl" / "meta" / "env_stock_trading" / "env_stocktrading.py")
+spec = importlib.util.spec_from_file_location("finrl_env_stocktrading", FINRL_ENV_PATH)
+finrl_env = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(finrl_env)
+StockTradingEnv = finrl_env.StockTradingEnv
 
 TICKERS = ["RELIANCE","TCS","HDFCBANK","INFY","SBIN"]
 TECHS = ["wma_gap","atr_pct","vol_ratio"]
