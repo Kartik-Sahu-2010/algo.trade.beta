@@ -1,11 +1,11 @@
-name: WMA 5pct Drawdown Diagnostics
+name: WMA 5pct ATR Trail
 
 on:
   push:
     branches:
       - chatgpt-wma-backtest
     paths:
-      - "scripts/chatgpt_wma5pct_drawdown_streak_diagnostics.py"
+      - "scripts/chatgpt_wma5pct_atrtrail.py"
       - ".github/workflows/chatgpt_wma_backtest.yml"
   workflow_dispatch:
 
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  diagnose:
+  backtest:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -41,17 +41,17 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check numpy pandas
 
-      - name: Run streak and drawdown diagnostics
+      - name: Run ATR trailing-stop backtest
         run: |
           cd app/scripts
-          python chatgpt_wma5pct_drawdown_streak_diagnostics.py \
+          python chatgpt_wma5pct_atrtrail.py \
             --data-dir ../../nse-data/src/NSE_eod_data/daily \
-            --out-dir ../wma5pct_drawdown_diagnostics
+            --out-dir ../wma5pct_atrtrail_output
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
-          name: wma5pct-drawdown-diagnostics
-          path: app/wma5pct_drawdown_diagnostics/
+          name: wma5pct-atrtrail
+          path: app/wma5pct_atrtrail_output/
           if-no-files-found: error
           retention-days: 7
