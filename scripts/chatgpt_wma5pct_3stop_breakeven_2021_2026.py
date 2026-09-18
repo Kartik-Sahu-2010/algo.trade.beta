@@ -148,13 +148,13 @@ def backtest(all_data):
         eq_rows.append({"Date":date,"Equity":equity,"Cash":cash,"HoldingsValue":holdings,
                         "Exposure":holdings/equity if equity>0 else 0.0,
                         "OpenPositions":len(positions),
-                        "TargetDoneOpenPositions":sum(1 for p in positions.values() if p.target_done)})
+                        "PartiallyBookedOpenPositions":sum(1 for p in positions.values() if p.target_done)})
 
     eq=pd.DataFrame(eq_rows).sort_values("Date").drop_duplicates("Date",keep="last")
     final_date=eq.Date.iloc[-1]
     for sym,pos in list(positions.items()):
         cash=close_position(pos,final_date,pos.last_price,"END_OF_TEST",cash,trades)
-    eq.loc[eq.index[-1],["Equity","Cash","HoldingsValue","Exposure","OpenPositions","TargetDoneOpenPositions"]]=[cash,cash,0.0,0.0,0,0]
+    eq.loc[eq.index[-1],["Equity","Cash","HoldingsValue","Exposure","OpenPositions","PartiallyBookedOpenPositions"]]=[cash,cash,0.0,0.0,0,0]
     return eq,pd.DataFrame(trades),pd.DataFrame(partials)
 
 def streak(signs):
