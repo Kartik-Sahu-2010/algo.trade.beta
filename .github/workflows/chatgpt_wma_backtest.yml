@@ -1,11 +1,11 @@
-name: WMA NIFTY WMA30 Filter Yearwise
+name: WMA NIFTY30 Filter Streaks
 
 on:
   push:
     branches:
       - chatgpt-wma-backtest
     paths:
-      - "scripts/chatgpt_wma5pct_nifty_wma30_filter_yearwise.py"
+      - "scripts/chatgpt_wma5pct_nifty30_filter_with_streaks.py"
       - ".github/workflows/chatgpt_wma_backtest.yml"
   workflow_dispatch:
 
@@ -41,17 +41,17 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --disable-pip-version-check numpy pandas yfinance
 
-      - name: Run NIFTY WMA30 filtered backtest
+      - name: Run exact NIFTY30 filtered backtest with streaks
         run: |
           cd app/scripts
-          python chatgpt_wma5pct_nifty_wma30_filter_yearwise.py \
+          python chatgpt_wma5pct_nifty30_filter_with_streaks.py \
             --data-dir ../../nse-data/src/NSE_eod_data/daily \
-            --out-dir ../wma_nifty_wma30_filter_output
+            --out-dir ../wma_nifty30_filter_streaks_output
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
-          name: wma-nifty-wma30-filter-yearwise
-          path: app/wma_nifty_wma30_filter_output/
+          name: wma-nifty30-filter-streaks
+          path: app/wma_nifty30_filter_streaks_output/
           if-no-files-found: error
           retention-days: 7
