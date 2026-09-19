@@ -121,7 +121,7 @@ def backtest_filtered(all_data, filter_dates=None):
                     n=int(math.floor(cash/px)); cost=n*px
                 if n<=0: continue
                 atr=float(r.ATR14)
-                dist=min(s.ATR_MULTIPLIER*atr,s.MAX_STOP_PCT*px)
+                dist=min(s.ATR_MULT*atr,s.MAX_STOP_PCT*px)
                 cash-=cost
                 positions[r.Symbol]=s.Position(
                     symbol=r.Symbol,original_shares=n,remaining_shares=n,
